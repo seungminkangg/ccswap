@@ -346,7 +346,8 @@ class CodexAutoSwitchEngine:
                 ))
                 return TickOutcome.NO_ACTION
             try:
-                result = self.switcher.switch_to(target, json_output=True)
+                result = self.switcher.switch_to(
+                    target, json_output=True, urgent=trigger == "at-limit")
             except Exception:
                 if self._restart_desktop:
                     state["schemaVersion"] = STATE_SCHEMA_VERSION

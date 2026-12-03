@@ -445,7 +445,7 @@ def _engine(switcher, events, **kw):
     return CodexAutoSwitchEngine(switcher, settings, events.append, **kw)
 
 
-def _over_limit(monkeypatch, switcher):
+def _over_limit(monkeypatch, switcher, active_pct=95):
     from claude_swap.models import AccountSnapshot, AccountsSnapshot
     from claude_swap.usage_store import UsageEntry
 
@@ -454,7 +454,7 @@ def _over_limit(monkeypatch, switcher):
             AccountSnapshot(number=n, email=f"{n}@example.com", org_name="Codex", org_uuid=n,
                             is_active=n == "2", kind="oauth", switchable=True,
                             usage=UsageEntry(last_good={"five_hour": {"pct": pct}}))
-            for n, pct in (("1", 10), ("2", 95))
+            for n, pct in (("1", 10), ("2", active_pct))
         )
         return AccountsSnapshot("2", rows, taken_at=0)
 
@@ -474,6 +474,21 @@ def test_auto_switch_waits_for_a_busy_desktop_without_cooldown(accounts, mac, mo
     assert events[-1].kind == "no-switch" and events[-1].reason == "desktop-busy"
     assert not (switcher.backup_dir / STATE_FILENAME).exists()
     assert mac.calls == []
+
+
+def test_auto_switch_at_the_limit_does_not_wait_for_a_busy_desktop(accounts, mac, monkeypatch):
+    # 2026-12-03: 13-21 turns kept the app "busy" for 20 minutes while the
+    # active login ran from 90% to 100%; at the limit those turns already fail.
+    switcher, home = accounts
+    (home / "thread_history_1.sqlite").unlink()
+    _history(home, ("inProgress", NOW - 10))
+    mac.start_app()
+    _over_limit(monkeypatch, switcher, active_pct=100)
+    events = []
+
+    assert _engine(switcher, events).tick() is TickOutcome.SWITCHED
+
+    assert switcher.current_account_number() == "1"
 
 
 def test_auto_switch_restarts_an_idle_desktop(accounts, mac, monkeypatch):

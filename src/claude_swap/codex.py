@@ -700,14 +700,15 @@ class CodexAccountSwitcher:
             raise SwitchError("Codex state changed during switch; retry")
         raise ConfigError("Current Codex auth.json is unreadable; refusing to overwrite it")
 
-    def switch_to(self, identifier: str, json_output: bool = False, force: bool = False) -> dict[str, Any]:
+    def switch_to(self, identifier: str, json_output: bool = False, force: bool = False,
+                  urgent: bool = False) -> dict[str, Any]:
         """Switch the default login; every switch path (rotation, strategies,
         auto, menu bar) lands here. With ``codex.restartDesktop`` a running,
         idle Codex desktop is quit first and reopened on the selected login."""
         if self.restart_desktop:
             from claude_swap.codex_desktop import switch_with_desktop
 
-            return switch_with_desktop(self, identifier, json_output=json_output)
+            return switch_with_desktop(self, identifier, json_output=json_output, urgent=urgent)
         return self._switch_auth(identifier, json_output=json_output, force=force)
 
     def _switch_preflight(self, identifier: str) -> str:

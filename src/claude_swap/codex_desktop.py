@@ -580,8 +580,12 @@ def plan(switcher: CodexAccountSwitcher) -> str:
 
 def switch_with_desktop(
     switcher: CodexAccountSwitcher, identifier: str, json_output: bool = False,
+    urgent: bool = False,
 ) -> dict[str, Any]:
-    """Switch ``auth.json`` and restart a running, idle Codex desktop around it."""
+    """Switch ``auth.json`` and restart a running, idle Codex desktop around it.
+
+    ``urgent`` (the active login is at its limit) skips the idle wait: every
+    turn is already failing, and the restart resumes the limit-stopped ones."""
     from claude_swap.codex import _codex_restart_hint
 
     lock = FileLock(switcher.backup_dir / ".codex_desktop.lock", timeout=1.0)
@@ -613,7 +617,7 @@ def switch_with_desktop(
             raise SwitchError(f"Codex desktop handoff refused: {problem}; account unchanged")
         app = scan.app
         state, detail = desktop_activity(switcher.codex_home, app.started)
-        if state != "idle":
+        if state != "idle" and not urgent:
             return _stay(switcher, "desktop-busy",
                          f"Waiting for Codex desktop to go idle ({detail}); account unchanged.",
                          json_output)

@@ -39,7 +39,7 @@ class FakeCodexSwitcher:
         active = next((a.number for a in self.accounts if a.is_active), None)
         return AccountsSnapshot(active, self.accounts, taken_at=0)
 
-    def switch_to(self, number: str, *, json_output: bool) -> dict:
+    def switch_to(self, number: str, *, json_output: bool, urgent: bool = False) -> dict:
         self.switched_to.append(number)
         source = next(account for account in self.accounts if account.is_active)
         target = next(account for account in self.accounts if account.number == number)
