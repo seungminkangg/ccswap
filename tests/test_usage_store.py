@@ -6,12 +6,14 @@ import json
 
 import pytest
 
-from claude_swap import oauth, usage_store
-from claude_swap.usage_store import (
+from ccswap import oauth, usage_store
+from ccswap.usage_store import (
     BACKOFF_BASE_S,
     BACKOFF_CAP_S,
     CLAIM_TTL_S,
     RATE_LIMIT_TRUST_MAX_AGE_S,
+    REFUSED_BACKOFF_S,
+    REFUSED_STRIKES,
     SERVE_TTL_S,
     STALE_OK_S,
     TRUST_MAX_AGE_S,
@@ -316,6 +318,76 @@ class TestBackoff:
 
     def test_backoff_cap(self):
         assert usage_store._failure_backoff_s(50, None) == BACKOFF_CAP_S
+
+    def test_a_standing_refusal_backs_off_past_the_cap(self):
+        # 403 means the endpoint will not serve this identity at all (a
+        # setup-token account, typically). The plain curve treats that like a
+        # timeout and re-asks every BACKOFF_CAP_S forever — six requests/hour
+        # of the measured identity budget spent on a question that cannot be
+        # answered. Measured in the wild at consecutiveFailures 218 and 538.
+        assert usage_store._failure_backoff_s(50, None, refused=True) == (
+            REFUSED_BACKOFF_S
+        ), "a refused row must back off past the transient-failure cap"
+        assert usage_store._failure_backoff_s(50, None) == BACKOFF_CAP_S, (
+            "and the floor must not leak into ordinary failures"
+        )
+
+    def test_the_refusal_floor_waits_for_its_strikes(self):
+        # Early refusals keep the plain curve: a single 403 is not yet evidence
+        # of a standing refusal, and the first strikes are cheap (30s, 60s).
+        for n in range(1, REFUSED_STRIKES):
+            assert usage_store._failure_backoff_s(n, None, refused=True) == (
+                usage_store._failure_backoff_s(n, None)
+            ), f"strike {n} is below REFUSED_STRIKES and must not take the floor"
+        assert usage_store._failure_backoff_s(REFUSED_STRIKES, None, refused=True) == (
+            REFUSED_BACKOFF_S
+        )
+
+    def test_the_refusal_floor_stays_inside_the_park_bound(self):
+        # The floor must never hold a row un-pollable past the ceiling its own
+        # trust uses (TRUST_MAX_AGE_S for non-429 waits), or the row goes
+        # un-pollable and unknown together and the unhealthy-tick counter reads
+        # that as a failing account. Holds for every Retry-After a refusal
+        # could carry — `_classify_usage_error` parses the header for any
+        # HTTPError code, 403 included.
+        #
+        # `rate_limited=False` is not a convenience here: REFUSED_ERRORS and
+        # "http-429" are disjoint, so `record()` can never set both flags. The
+        # 429 arms cap at BACKOFF_CAP_S and would cut the floor, which is
+        # exactly why the floor may live on `computed` without touching them.
+        assert REFUSED_BACKOFF_S < TRUST_MAX_AGE_S
+        assert "http-429" not in usage_store.REFUSED_ERRORS
+        for ask in (None, 0.0, 300.0, 3600.0, 99999.0):
+            wait = usage_store._failure_backoff_s(
+                50, ask, rate_limited=False, refused=True
+            )
+            assert REFUSED_BACKOFF_S <= wait <= TRUST_MAX_AGE_S, (
+                f"ask={ask} left the park bound"
+            )
+
+    def test_a_refused_row_is_not_quarantined_as_a_dead_token(self, store, clock):
+        # 403 is the endpoint refusing a scope, not the server rejecting the
+        # grant: the credential may be fine for inference and can gain access
+        # later. So the row backs off; it must not earn a dead-token strike.
+        for _ in range(REFUSED_STRIKES + 1):
+            store.record({"1": FetchRecord(error="http-403")}, IDENT)
+            clock.advance(REFUSED_BACKOFF_S + 1)
+        entry = store.entries(IDENT)["1"]
+        assert entry.auth_dead_strikes == 0
+        assert not entry.token_dead()
+
+    def test_a_success_lifts_the_refusal_floor(self, store, clock):
+        for _ in range(REFUSED_STRIKES):
+            store.record({"1": FetchRecord(error="http-403")}, IDENT)
+            clock.advance(REFUSED_BACKOFF_S + 1)
+        store.record({"1": FetchRecord(usage={})}, IDENT)
+        assert store.entries(IDENT)["1"].consecutive_failures == 0
+        store.record({"1": FetchRecord(error="http-403")}, IDENT)
+        entry = store.entries(IDENT)["1"]
+        assert entry.backoff_until == pytest.approx(clock.now + BACKOFF_BASE_S), (
+            "a refused row that recovered starts its next refusal from the "
+            "bottom of the curve, not from the floor"
+        )
 
     def test_huge_failure_count_does_not_overflow(self):
         # A permanently failing account increments consecutiveFailures forever;
@@ -1512,7 +1584,7 @@ class TestHourScale429FloorEngagesThroughStore:
     """
 
     def _plan_after_first_success(self, store, clock, legacy_recency: bool):
-        from claude_swap import poll_policy
+        from ccswap import poll_policy
 
         store.record(
             {"1": FetchRecord(error="http-429", retry_after_s=3600.0)}, IDENT
@@ -1543,7 +1615,7 @@ class TestHourScale429FloorEngagesThroughStore:
         return recent, interval
 
     def test_floor_engages_at_first_post_block_success(self, store, clock):
-        from claude_swap import poll_policy
+        from ccswap import poll_policy
 
         recent, interval = self._plan_after_first_success(
             store, clock, legacy_recency=False
@@ -1555,7 +1627,7 @@ class TestHourScale429FloorEngagesThroughStore:
         # Documents the regression the fix closes: with the old inline recency
         # (measured from the 429 stamp), the first post-block success sees
         # recent_429=False and the POST_429 floor never engages.
-        from claude_swap import poll_policy
+        from ccswap import poll_policy
 
         recent, interval = self._plan_after_first_success(
             store, clock, legacy_recency=True
@@ -1574,7 +1646,7 @@ class TestHourScale429FloorEngagesThroughStore:
         # it only works because recent_429 is True at each episode's first
         # success (the fix). Uses short (60s) blocks so the episodes are quick;
         # the growth is independent of the block length.
-        from claude_swap import poll_policy
+        from ccswap import poll_policy
 
         intervals = []
         for _ in range(6):
@@ -1630,11 +1702,11 @@ class TestFingerprintBoundStrikes:
     (add, import, switch persist, gate CAS) heals the strike automatically."""
 
     def _store(self, tmp_path):
-        from claude_swap.usage_store import UsageStore
+        from ccswap.usage_store import UsageStore
         return UsageStore(tmp_path / "usage.json")
 
     def _record_invalid_grant(self, store, num="1", fp="fp-dead"):
-        from claude_swap.usage_store import FetchRecord
+        from ccswap.usage_store import FetchRecord
         identities = {num: ("a@example.com", "")}
         claims = store.reserve([num], identities, respect_plans=False)
         store.record(
@@ -1791,6 +1863,79 @@ class TestAdopt:
         store.adopt({"1": (USAGE, 0.0)}, IDENT, hold_s=900.0)
         store.adopt({"1": (USAGE, 0.0)}, IDENT, hold_s=60.0)
         assert store.entries(IDENT)["1"].held_until == clock.now + 60.0
+
+    @staticmethod
+    def _rejected_reading(
+        clock, deadline_in: float, retry_after_s: float | None = 3600.0
+    ) -> dict:
+        """A setup-token header-probe reading refused for quota (see
+        ``oauth.request_usage_via_probe``), its ``resets_at`` stamp
+        ``deadline_in`` seconds from this clock's now. With a Retry-After
+        that stamp is the server's deadline; without one it is the quota
+        reset copied from the unified headers."""
+        from datetime import datetime, timezone
+
+        resets_at = datetime.fromtimestamp(
+            clock.now + deadline_in, tz=timezone.utc
+        ).isoformat()
+        return {
+            **USAGE,
+            "rejected": {"retry_after_s": retry_after_s, "resets_at": resets_at},
+            "source": oauth.USAGE_SOURCE_HEADERS,
+        }
+
+    def test_rejection_deadline_carries_over_as_backoff(self, store, clock):
+        """A refused probe's deadline binds every machine: an adopted
+        reading's absolute ``resets_at`` becomes this store's backoff, so no
+        collector probes before it ends. The Retry-After (3600s) was
+        relative to the other machine's fetch, so it is not re-added."""
+        reading = self._rejected_reading(clock, 1800.0)
+        assert store.adopt({"1": (reading, 1800.0)}, IDENT) == {"1"}
+        entry = store.entries(IDENT)["1"]
+        assert entry.backoff_until == pytest.approx(clock.now + 1800.0)
+        assert entry.last_error is None and entry.consecutive_failures == 0
+        clock.advance(SERVE_TTL_S + 1)  # stale: every mode would fetch now
+        assert store.reserve(["1"], IDENT, respect_plans=False) == {}
+        assert store.reserve(["1"], IDENT, respect_plans=True) == {}
+        clock.advance(1800.0)
+        assert set(store.reserve(["1"], IDENT, respect_plans=False)) == {"1"}
+
+    def test_rejection_without_retry_after_installs_no_backoff(self, store, clock):
+        """No Retry-After means ``resets_at`` is the quota reset, not a
+        deadline: like the local path (``record``), adoption leaves the row
+        on bounded polling so an early quota grant is still observed."""
+        reading = self._rejected_reading(clock, 1800.0, retry_after_s=None)
+        assert store.adopt({"1": (reading, 0.0)}, IDENT) == {"1"}
+        assert store.entries(IDENT)["1"].backoff_until is None
+        # The same reading recorded locally installs none either.
+        store.record({"2": FetchRecord(usage=reading)}, IDENT)
+        assert store.entries(IDENT)["2"].backoff_until is None
+
+    def test_past_or_unadopted_rejection_leaves_backoff_alone(self, store, clock):
+        # A deadline already behind us is no reason to wait.
+        store.adopt({"1": (self._rejected_reading(clock, -10.0), 0.0)}, IDENT)
+        assert store.entries(IDENT)["1"].backoff_until is None
+        # A reading older than this machine's own is not adopted, deadline
+        # included.
+        store.record({"2": FetchRecord(usage=USAGE)}, IDENT)
+        clock.advance(10)
+        assert store.adopt({"2": (self._rejected_reading(clock, 1800.0), 30.0)}, IDENT) == set()
+        assert store.entries(IDENT)["2"].backoff_until is None
+
+    def test_rejection_deadline_never_shortens_and_is_capped(self, store, clock):
+        # This machine's own 429 already parks the row past the deadline.
+        store.record(
+            {"1": FetchRecord(error="http-429", retry_after_s=4000.0)}, IDENT
+        )
+        parked = store.entries(IDENT)["1"].backoff_until
+        assert parked > clock.now + 1800.0
+        store.adopt({"1": (self._rejected_reading(clock, 1800.0), 0.0)}, IDENT)
+        assert store.entries(IDENT)["1"].backoff_until == parked
+        # An absurd deadline is bounded like a 429's ask.
+        store.adopt({"2": (self._rejected_reading(clock, 10 * 86400.0), 0.0)}, IDENT)
+        assert store.entries(IDENT)["2"].backoff_until == pytest.approx(
+            clock.now + usage_store.RETRY_AFTER_FLOOR_CAP_S
+        )
 
     def _usage_resetting_in(self, clock, five_hour_s, scoped_s=None):
         from datetime import datetime, timezone

@@ -9,9 +9,9 @@ from unittest.mock import patch
 
 import pytest
 
-from claude_swap import oauth
-from claude_swap.exceptions import ConfigError, SwitchError
-from claude_swap.json_output import (
+from ccswap import oauth
+from ccswap.exceptions import ConfigError, SwitchError
+from ccswap.json_output import (
     SCHEMA_VERSION,
     USAGE_NO_CREDENTIALS,
     USAGE_TOKEN_EXPIRED,
@@ -20,9 +20,9 @@ from claude_swap.json_output import (
     usage_fields,
     usage_to_json,
 )
-from claude_swap.credentials import ActiveCredentials
-from claude_swap.models import Platform
-from claude_swap.switcher import ClaudeAccountSwitcher
+from ccswap.credentials import ActiveCredentials
+from ccswap.models import Platform
+from ccswap.switcher import ClaudeAccountSwitcher
 
 
 # --------------------------------------------------------------------------- #
@@ -191,7 +191,7 @@ class TestJsonHelpers:
         assert "aheadOfPace" not in out["sevenDay"]
 
     def test_usage_fields_variants(self):
-        from claude_swap.json_output import (
+        from ccswap.json_output import (
             USAGE_KEYCHAIN_UNAVAILABLE,
             USAGE_NO_CREDENTIALS,
             USAGE_RELOGIN_REQUIRED,
@@ -215,19 +215,19 @@ class TestJsonHelpers:
         }
 
     def test_account_row_includes_alias_when_set(self):
-        from claude_swap.json_output import account_row
+        from ccswap.json_output import account_row
 
         row = account_row(1, "a@x.com", "", "", True, None, alias="dev")
         assert row["alias"] == "dev"
 
     def test_account_row_omits_alias_when_unset(self):
-        from claude_swap.json_output import account_row
+        from ccswap.json_output import account_row
 
         row = account_row(1, "a@x.com", "", "", True, None)
         assert "alias" not in row
 
     def test_account_row_includes_login_expiry_when_known(self):
-        from claude_swap.json_output import account_row
+        from ccswap.json_output import account_row
 
         row = account_row(
             1, "a@x.com", "", "", True, None, login_expires_at="2026-10-08T01:06:36Z"
@@ -235,7 +235,7 @@ class TestJsonHelpers:
         assert row["loginExpiresAt"] == "2026-10-08T01:06:36Z"
 
     def test_account_row_omits_login_expiry_when_unknown(self):
-        from claude_swap.json_output import account_row
+        from ccswap.json_output import account_row
 
         assert "loginExpiresAt" not in account_row(1, "a@x.com", "", "", True, None)
 
@@ -277,7 +277,7 @@ class TestListJson:
         with patch.object(switcher, "_read_active_credentials",
                           return_value=ActiveCredentials(active_creds, False)), \
              patch.object(switcher, "_read_account_credentials", return_value=backup_creds), \
-             patch("claude_swap.oauth.try_fetch_usage_for_account", return_value=oauth.UsageOutcome(usage)):
+             patch("ccswap.oauth.try_fetch_usage_for_account", return_value=oauth.UsageOutcome(usage)):
             payload = switcher.list_accounts(json_output=True)
 
         # Method itself prints nothing — the CLI serializes.
@@ -304,7 +304,7 @@ class TestListJson:
         with patch.object(switcher, "_read_active_credentials",
                           return_value=ActiveCredentials(active_creds, False)), \
              patch.object(switcher, "_read_account_credentials", return_value=""), \
-             patch("claude_swap.oauth.try_fetch_usage_for_account", return_value=oauth.UsageOutcome(None)):
+             patch("ccswap.oauth.try_fetch_usage_for_account", return_value=oauth.UsageOutcome(None)):
             payload = switcher.list_accounts(json_output=True)
 
         by_num = {a["number"]: a for a in payload["accounts"]}
@@ -330,7 +330,7 @@ class TestListJson:
         with patch.object(switcher, "_read_active_credentials",
                           return_value=ActiveCredentials(active_creds, False)), \
              patch.object(switcher, "_read_account_credentials", return_value=backup_creds), \
-             patch("claude_swap.oauth.try_fetch_usage_for_account", return_value=oauth.UsageOutcome(None)):
+             patch("ccswap.oauth.try_fetch_usage_for_account", return_value=oauth.UsageOutcome(None)):
             payload = switcher.list_accounts(json_output=True)
 
         by_num = {a["number"]: a for a in payload["accounts"]}
@@ -353,7 +353,7 @@ class TestListJson:
         with patch.object(switcher, "_read_active_credentials",
                           return_value=ActiveCredentials(active_creds, False)), \
              patch.object(switcher, "_read_account_credentials", return_value=""), \
-             patch("claude_swap.oauth.try_fetch_usage_for_account", return_value=oauth.UsageOutcome(None)):
+             patch("ccswap.oauth.try_fetch_usage_for_account", return_value=oauth.UsageOutcome(None)):
             payload = switcher.list_accounts(json_output=True)
 
         by_num = {a["number"]: a for a in payload["accounts"]}
@@ -378,7 +378,7 @@ class TestListJson:
         """
         import time as time_mod
 
-        from claude_swap.usage_store import FetchRecord, UsageStore
+        from ccswap.usage_store import FetchRecord, UsageStore
 
         sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
         active_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
@@ -400,7 +400,7 @@ class TestListJson:
         with patch.object(switcher, "_read_active_credentials",
                           return_value=ActiveCredentials(active_creds, False)), \
              patch.object(switcher, "_read_account_credentials", return_value=""), \
-             patch("claude_swap.oauth.try_fetch_usage_for_account",
+             patch("ccswap.oauth.try_fetch_usage_for_account",
                    return_value=oauth.UsageOutcome(None, error="timeout")):
             payload = switcher.list_accounts(json_output=True)
 
@@ -452,7 +452,7 @@ class TestStatusJson:
 
         with patch.object(switcher, "_read_active_credentials",
                           return_value=ActiveCredentials(active_creds, False)), \
-             patch("claude_swap.oauth.try_fetch_usage_for_account", return_value=oauth.UsageOutcome(usage)):
+             patch("ccswap.oauth.try_fetch_usage_for_account", return_value=oauth.UsageOutcome(usage)):
             payload = switcher.status(json_output=True)
 
         assert capsys.readouterr().out == ""
@@ -469,7 +469,7 @@ class TestStatusJson:
     ):
         import time as time_mod
 
-        from claude_swap.usage_store import UsageEntry
+        from ccswap.usage_store import UsageEntry
 
         sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
         active_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
@@ -483,11 +483,13 @@ class TestStatusJson:
             age_s=4000.0,
             last_error="http-429",
             backoff_until=time_mod.time() + 3600,
+            next_poll_at=time_mod.time() + 3600,
+            last_429_at=time_mod.time() - 60,
         )
 
         with patch.object(switcher, "_read_active_credentials",
                           return_value=ActiveCredentials(active_creds, False)), \
-             patch.object(switcher, "_active_account_usage", return_value=entry):
+             patch.object(switcher, "_active_account_usage", return_value=(entry, None)):
             payload = switcher.status(json_output=True)
 
         active = payload["active"]
@@ -497,6 +499,9 @@ class TestStatusJson:
         assert active["lastGoodAgeSeconds"] == 4000.0
         assert active["usageError"] == "http-429"
         assert active["usageRetryAt"].endswith("Z")
+        assert active["usageBackoffUntil"] == active["usageRetryAt"]
+        assert active["usageNextPollAt"].endswith("Z")
+        assert active["usageLast429At"].endswith("Z")
 
     def test_status_managed_includes_alias(
         self, temp_home: Path, mock_claude_config: Path,
@@ -512,7 +517,7 @@ class TestStatusJson:
 
         with patch.object(switcher, "_read_active_credentials",
                           return_value=ActiveCredentials(active_creds, False)), \
-             patch("claude_swap.oauth.try_fetch_usage_for_account", return_value=oauth.UsageOutcome(None)):
+             patch("ccswap.oauth.try_fetch_usage_for_account", return_value=oauth.UsageOutcome(None)):
             payload = switcher.status(json_output=True)
 
         assert payload["active"]["alias"] == "dev"
@@ -569,7 +574,7 @@ def _install_patches(switcher, creds_store, configs_store, live_state):
         patch.object(switcher, "_write_credentials",
                      side_effect=lambda c: live_state.__setitem__("creds", c)),
         # Don't make network calls from the (suppressed) post-switch usage path.
-        patch("claude_swap.oauth.try_fetch_usage_for_account", return_value=oauth.UsageOutcome(None)),
+        patch("ccswap.oauth.try_fetch_usage_for_account", return_value=oauth.UsageOutcome(None)),
     ]
     for p in patches:
         p.start()
@@ -793,6 +798,50 @@ class TestAccountRowFailure:
         assert "usageRetryAt" not in row
 
 
+class TestAccountRowSchedule:
+    """#22: the additive refresh-schedule fields, on every usageStatus."""
+
+    def test_ok_row_carries_the_schedule(self):
+        row = account_row(
+            2, "b@example.com", "", "", False, {"five_hour": {"pct": 5.0}},
+            usage_fetched_at=1_800_000_000.0,
+            next_poll_at=1_800_000_600.0, last_429_at=1_799_999_000.0,
+        )
+        assert row["usageStatus"] == "ok"
+        assert row["usageNextPollAt"] == "2027-01-15T08:10:00Z"
+        assert row["usageLast429At"] == "2027-01-15T07:43:20Z"
+        assert "usageBackoffUntil" not in row
+
+    def test_backoff_matches_retry_at(self):
+        row = account_row(
+            2, "b@example.com", "", "", False, None,
+            last_error="http-429", backoff_until=1_800_000_000.0,
+        )
+        assert row["usageBackoffUntil"] == row["usageRetryAt"]
+
+    def test_no_schedule_adds_nothing(self):
+        row = account_row(2, "b@example.com", "", "", False, None)
+        assert not {"usageNextPollAt", "usageLast429At", "usageBackoffUntil"} & row.keys()
+
+    def test_list_payload_passes_the_entry_schedule(self, temp_home: Path):
+        from ccswap.usage_store import UsageEntry
+
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        now = switcher._usage_store.clock()
+        entry = UsageEntry(
+            next_poll_at=now + 600, last_429_at=now - 60,
+            last_error="http-429", backoff_until=now + 300,
+        )
+        payload = switcher._build_list_payload(
+            [(1, "a@example.com", "", "", True, "", "")], {"1": entry},
+        )
+        row = payload["accounts"][0]
+        assert row["usageNextPollAt"].endswith("Z")
+        assert row["usageLast429At"].endswith("Z")
+        assert row["usageBackoffUntil"] == row["usageRetryAt"]
+
+
 class TestAccountRowDisabled:
     """The additive ``disabled`` field on --list rows."""
 
@@ -820,7 +869,7 @@ class TestUsageFromJson:
     def test_round_trips_what_the_api_measured(self):
         import time
 
-        from claude_swap.json_output import usage_from_json, usage_to_json
+        from ccswap.json_output import usage_from_json, usage_to_json
 
         back = usage_from_json(usage_to_json(self.INTERNAL, fetched_at=time.time()))
         # Pace fields are dropped; countdown/clock are rebuilt from resets_at,
@@ -830,10 +879,91 @@ class TestUsageFromJson:
             assert window.pop("countdown") and window.pop("clock")
         assert back == self.INTERNAL
 
+    def test_header_probe_reading_keeps_its_source_and_rejection(self):
+        """An imported setup-token reading must still read as partial or
+        refused on the other machine, not as a healthy endpoint reading."""
+        from ccswap.json_output import usage_from_json, usage_to_json
+
+        internal = {
+            "five_hour": {"pct": 5.0},
+            "rejected": {"retry_after_s": 60.0,
+                         "resets_at": "2099-01-01T05:00:00+00:00"},
+            "source": oauth.USAGE_SOURCE_HEADERS,
+        }
+        exported = usage_to_json(internal)
+        assert exported["source"] == "headers"
+        assert exported["rejected"] == {
+            "retryAfterS": 60.0, "resetsAt": "2099-01-01T05:00:00+00:00",
+        }
+        back = usage_from_json(exported)
+        back["five_hour"].pop("countdown", None)
+        back["five_hour"].pop("clock", None)
+        assert back == internal
+        assert oauth.account_headroom(back) == 0.0
+        partial = usage_from_json({"fiveHour": {"pct": 5}, "source": "headers"})
+        assert oauth.account_headroom(partial) is None
+
+    def test_a_spent_fable_row_keeps_its_probe_pause(self):
+        """Without it the importing machine would ask Fable again on its
+        next poll, where the reading's own machine does not."""
+        from ccswap.json_output import usage_from_json, usage_to_json
+
+        internal = {
+            "seven_day": {"pct": 40.0},
+            "scoped": [{
+                "name": "Fable", "pct": 100.0,
+                "resets_at": "2099-01-01T05:00:00+00:00",
+                "probe_after": "2099-01-01T04:00:00+00:00",
+            }],
+            "source": oauth.USAGE_SOURCE_HEADERS,
+        }
+        exported = usage_to_json(internal)
+        assert exported["scoped"][0]["probeAfter"] == "2099-01-01T04:00:00+00:00"
+        back = usage_from_json(exported)
+        assert back["scoped"][0]["probe_after"] == "2099-01-01T04:00:00+00:00"
+        # A row with room carries no such field.
+        assert "probeAfter" not in usage_to_json(
+            {"scoped": [{"name": "Fable", "pct": 40.0}]}
+        )["scoped"][0]
+
+    @pytest.mark.parametrize("bad", [5, "soon", ""])
+    def test_an_unreadable_probe_pause_is_refused(self, bad):
+        from ccswap.json_output import usage_from_json
+
+        with pytest.raises(ValueError, match="probeAfter"):
+            usage_from_json(
+                {"scoped": [{"name": "Fable", "pct": 100, "probeAfter": bad}]}
+            )
+
     def test_a_window_without_a_reset_keeps_its_pct(self):
-        from claude_swap.json_output import usage_from_json
+        from ccswap.json_output import usage_from_json
 
         assert usage_from_json({"fiveHour": {"pct": 3}}) == {"five_hour": {"pct": 3.0}}
+
+    @pytest.mark.parametrize("window, key, other", [
+        ("five_hour", "fiveHour", "seven_day"), ("seven_day", "sevenDay", "five_hour"),
+    ])
+    @pytest.mark.parametrize("resets_at", [None, "2099-01-01T05:00:00+00:00"])
+    def test_a_window_without_a_figure_round_trips(self, window, key, other, resets_at):
+        # ``list --json`` emits ``"pct": null`` for a window reported without a
+        # utilization figure; ``cswap import-usage`` must read that document back.
+        import time
+
+        from ccswap.json_output import usage_from_json, usage_to_json
+
+        internal = {
+            window: {"pct": None},
+            other: {"pct": 40.0, "resets_at": "2099-01-07T00:00:00+00:00"},
+        }
+        if resets_at:
+            internal[window]["resets_at"] = resets_at
+        exported = usage_to_json(internal, fetched_at=time.time())
+        assert exported[key]["pct"] is None
+        back = usage_from_json(exported)
+        for entry in back.values():
+            entry.pop("countdown", None)
+            entry.pop("clock", None)
+        assert back == internal
 
     @pytest.mark.parametrize("usage", [
         None,
@@ -842,13 +972,100 @@ class TestUsageFromJson:
         {"fiveHour": {"pct": -1}},
         {"fiveHour": {"pct": float("nan")}},
         {"fiveHour": {"pct": True}},
+        {"fiveHour": {}},
+        {"fiveHour": {"pct": None, "resetsAt": "next tuesday"}},
+        {"spend": {"pct": None, "used": 1, "limit": 2, "currency": "USD"}},
+        {"scoped": [{"name": "Fable", "pct": None}]},
+        # a header probe never reports a window without a figure
+        {"fiveHour": {"pct": None}, "sevenDay": {"pct": 5}, "source": "headers"},
         {"sevenDay": {"pct": 1, "resetsAt": "next tuesday"}},
         {"spend": {"pct": 1, "used": 1, "currency": "USD"}},
         {"scoped": [{"pct": 1}]},
         {"scoped": {"name": "Fable", "pct": 1}},
+        {"source": "headers"},
+        {"rejected": "yes"},
+        {"rejected": {"retryAfterS": "30"}},
     ])
     def test_malformed_usage_is_refused(self, usage):
-        from claude_swap.json_output import usage_from_json
+        from ccswap.json_output import usage_from_json
 
         with pytest.raises(ValueError):
             usage_from_json(usage)
+
+
+def test_scoped_five_hour_window_carries_window_and_no_pace():
+    from ccswap.json_output import usage_to_json
+
+    usage = {"scoped": [
+        {"name": "Gemini · 5h", "window": "5h", "pct": 90.0, "resets_at": "2027-01-15T13:00:00Z"},
+        {"name": "Gemini · weekly", "window": "weekly", "pct": 90.0,
+         "resets_at": "2027-01-18T08:00:00Z"},
+    ]}
+    out = usage_to_json(usage, fetched_at=1_800_000_000.0)["scoped"]
+    assert out[0]["window"] == "5h" and "expectedPct" not in out[0]
+    assert out[1]["window"] == "weekly" and "expectedPct" in out[1]
+
+
+class TestUsageWindows:
+    def test_claude_five_hour_weekly_and_model(self):
+        from ccswap.json_output import usage_windows
+
+        usage = {
+            "five_hour": {"pct": 19.0, "resets_at": "2026-11-18T12:00:00Z"},
+            "seven_day": {"pct": 40.0, "resets_at": "2026-11-23T12:00:00Z"},
+            "scoped": [{"name": "Fable", "pct": 63.0}],
+        }
+        w = {x["id"]: x for x in usage_windows(usage)}
+        assert w["5h"]["pct"] == 19.0 and w["5h"]["durationS"] == 18000
+        assert w["5h"]["scope"] is None and w["5h"]["resetsAt"] == "2026-11-18T12:00:00Z"
+        assert w["7d"]["durationS"] == 604800
+        assert w["model:Fable"]["scope"] == {"model": "Fable"}
+        assert w["model:Fable"]["label"] == "Fable" and w["model:Fable"]["durationS"] == 604800
+
+    def test_claude_null_pct_survives(self):
+        from ccswap.json_output import usage_windows
+
+        (win,) = usage_windows({"five_hour": {"pct": None}})
+        assert win["pct"] is None
+
+    def test_codex_weekly_only(self):
+        from ccswap.json_output import usage_windows
+
+        (win,) = usage_windows({"weekly": {"pct": 5.0}})
+        assert (win["id"], win["label"], win["durationS"]) == ("weekly", "Weekly", 604800)
+
+    def test_codex_five_hour_and_weekly(self):
+        from ccswap.json_output import usage_windows
+
+        ids = [x["id"] for x in usage_windows(
+            {"five_hour": {"pct": 1.0}, "weekly": {"pct": 2.0}})]
+        assert ids == ["5h", "weekly"]
+
+    def test_agy_buckets_keep_group_and_bucket(self):
+        from ccswap.json_output import usage_windows
+
+        usage = {"scoped": [
+            {"name": "Pro · 5h", "group": "Pro", "bucket_id": "b1", "bucket_name": "Flash",
+             "window": "5h", "pct": 12.0, "resets_at": "2026-11-18T12:00:00Z"},
+            {"name": "Pro · weekly", "group": "Pro", "bucket_id": "b1", "bucket_name": "Flash",
+             "window": "weekly", "pct": 30.0, "resets_at": "2026-11-23T12:00:00Z"},
+        ]}
+        five, week = usage_windows(usage)
+        assert five["id"] == "Pro/b1/5h" and five["label"] == "Pro · 5h"
+        assert five["scope"] == {"group": "Pro", "bucket": "Flash"}
+        assert five["durationS"] == 18000 and "expectedPct" not in five
+        assert week["id"] == "Pro/b1/weekly" and week["durationS"] == 604800
+        shared = dict(usage["scoped"][1], group="Ultra", name="Ultra · weekly")
+        ids = [w["id"] for w in usage_windows({"scoped": [*usage["scoped"], shared]})]
+        assert len(set(ids)) == 3  # two groups on one bucket keep their own ids
+
+    def test_rows_carry_windows_and_source(self):
+        from ccswap.json_output import usage_row_fields
+
+        fresh = usage_row_fields({"five_hour": {"pct": 1.0}}, usage_fetched_at=1.0)
+        assert fresh["windowsSource"] == "usage" and fresh["windows"][0]["id"] == "5h"
+        stale = usage_row_fields(
+            None, usage_fetched_at=1.0, last_good_usage={"five_hour": {"pct": 2.0}})
+        assert stale["windowsSource"] == "lastGood" and stale["windows"][0]["pct"] == 2.0
+        none = usage_row_fields("token expired")
+        assert none["windows"] == [] and none["windowsSource"] is None

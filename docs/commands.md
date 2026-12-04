@@ -55,6 +55,20 @@ ccswap add-token --email user@example.com     # optional label override
 `--email` is optional; omitted values use `setup-token-{slot}@token.local`
 (or `api-key-{slot}@token.local` for API keys). No Anthropic API calls are made.
 
+**Setup-token usage.** Setup-tokens show `usage unavailable` by default, because the
+usage endpoint does not answer them (their scope is inference-only). With
+`ccswap config set usage.headerProbe true`, ccswap reads their 5h/7d utilization from
+the rate-limit headers of a 1-output-token Haiku request, sent at the normal poll
+cadence. `ccswap config set usage.fableProbe true` adds Fable's weekly window from a
+second 1-output-token Fable request per poll (the headers report a model's own weekly
+limit only on that model's responses; an account without Fable access shows no Fable
+row). Once that window is used up, ccswap keeps the row and sends no Fable request
+until it resets. Each probe is a real (tiny) request on that account's subscription,
+which is why both are off by default. Other per-model windows and extra-usage spend
+are not in those headers; a reading missing the 5h or 7d window (or a window
+`autoswitch.model` names; Fable's needs `usage.fableProbe`) is shown but not used for
+auto-switching.
+
 **API-key accounts.** Any bare `sk-ant-...` value that is not an OAuth token
 (`sk-ant-oat...`) registers a managed API-key account (the kind Claude Code uses
 after `/login` with a key) rather than an OAuth setup-token. It switches like any
@@ -71,22 +85,30 @@ ccswap run 2                     # Run an account in this terminal only (session
 ccswap auto                      # Auto-switch when nearing rate limits (see [auto-switching.md](auto-switching.md))
 ccswap auto --install-service    # Keep auto-switch running via launchd (macOS)
 ccswap codex list                # List saved Codex CLI accounts
+ccswap hub install               # Serve quota to T3 Code as a CLIProxyAPI hub (see [hub.md](hub.md))
+ccswap hub key                   # Print the hub's management key
 ccswap codex switch 2            # Switch the file-backed Codex login
 ccswap codex desktop             # Codex desktop handoff state (macOS)
 ccswap config                    # Show or edit settings (see [configuration.md](configuration.md))
-ccswap list                      # Claude + Codex accounts with quota and reset times
-ccswap list --provider codex     # Restrict to one provider (claude|codex|all)
+ccswap list                      # Every provider's accounts with quota and reset times
+ccswap list --provider codex     # Restrict to one provider (claude|codex|agy|all, any registered provider)
 ccswap list --token-status       # Add source-labelled OAuth token diagnostics
+ccswap list --sort reset         # Soonest reset first; 5h or 7d sorts by that window only
 ccswap status                    # Show current account
 ccswap add --slot 3              # Add account to a specific slot (prompts before overwrite)
 ccswap add --alias dev           # Add account and give it a short alias
 ccswap remove 2                  # Remove an account
 ccswap disable 2                 # Hold an account out of auto-rotation (keeps its login)
 ccswap enable 2                  # Return a disabled account to rotation
+ccswap standby 3                 # Use account 3 only when no regular account qualifies
+ccswap standby 3 --unset         # Make it a regular account again
+ccswap standby                   # List standby accounts (ccswap codex standby / ccswap agy standby for the others)
 ccswap alias 2 dev               # Give an account a short alias (usable anywhere NUM|EMAIL is)
 ccswap alias 2 --unset           # Remove an account's alias
 ccswap alias                     # List all aliases
 ccswap move 2 1                  # Assign an account to a slot (relocates to an empty slot, swaps if taken)
+ccswap history                   # Weekly usage over time per account, and when each would hit 100%
+ccswap history --days 14 --provider codex --json  # Longer look-back, one provider, machine-readable
 ccswap unclaimed                 # List stashed credential entries (slot + why they were stashed)
 ccswap unclaimed --purge ID      # Drop one (deletes its bytes; recover with /login + `ccswap add`)
 ccswap tui                       # Interactive dashboard (also: bare `ccswap`)
@@ -97,3 +119,33 @@ ccswap purge                     # Remove all ccswap data
 
 `ccswap codex redeem-reset NUM|EMAIL [--yes] [--json]` explicitly redeems one
 banked reset for a saved ChatGPT account (see [Codex](codex.md)).
+
+### Usage history
+
+Every time a usage store keeps a new reading (Claude, Codex and Antigravity alike), ccswap appends one row to a monthly file, `history/usage-YYYY-MM.jsonl`, under that provider's backup directory (`history/` in the backup root for Claude, `codex/history/`, `agy/history/`). A row is written only when the windows changed, plus a heartbeat every 6 hours so "held steady" differs from "nobody checked". It holds the time, provider, slot number, a stable id that is a hash, never an email, the time of that account's previous check, and each 5h and weekly window's percent and reset time. No emails, no tokens, no extra requests. Files and the directory are owner-only. Turn recording off with `history.enabled`, and bound the disk use with `history.retentionDays` (see [configuration.md](configuration.md)).
+
+`ccswap history [--provider claude|codex|agy|all] [--days N] [--json]` reads those rows (no network, no credentials). Per account and weekly window it prints a sparkline of the last N days (default 7), the latest percent, the time to reset, and a projection. The projection takes the average burn rate over the current weekly cycle's readings inside the last N days and says when the window would hit 100%, and whether that is before or after its reset. It needs two readings at least an hour apart; before that it prints "no pace yet". A rate that is flat or falling prints "not climbing". `--json` returns `{"schemaVersion", "days", "rows", "projections"}`.
+
+```text
+Weekly usage, last 7 day(s)
+  claude #1      ▁▁▂▂▃▃▃▄▄▅▅▅▆▆▆▆▇▇▇▇  71.0%  resets in 1d 6h; 14.2%/day, full in 2d 0h after the reset
+```
+
+### Provider commands
+
+`ccswap <provider> <verb>` addresses one provider by its registry id (`claude`,
+`codex`, `agy`, and any provider added later). Bare commands such as
+`ccswap switch` or `ccswap list --provider claude` still mean Claude Code, and
+`ccswap claude <verb>` is the explicit spelling (`ccswap claude list` lists only
+Claude Code).
+
+The verbs follow the provider's capabilities:
+
+- `add`, `list`, `status`, `usage` and `remove NUM|EMAIL [--yes]` for every provider.
+- `switch NUM|EMAIL [--json]` where the provider can switch accounts.
+- `switch [--strategy best|next-available|consume-first]` with no target only where
+  the provider has rotation strategies; otherwise a target is required.
+- `disable NUM|EMAIL` and `enable NUM|EMAIL` only where the provider can hold an
+  account out of rotation.
+
+Codex keeps its own parser (`run`, `redeem-reset`, and so on).

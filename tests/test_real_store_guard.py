@@ -18,7 +18,7 @@ The fix under test: ``conftest.py`` installs a process-global
 unwound the way a fixture patch can) that refuses any WRITE-mode ``open``/
 ``os.rename``/``os.mkdir``/``os.remove``/``os.rmdir`` whose target resolves,
 AT THE MOMENT OF THE CALL, under the REAL (currently-computed, not cached)
-``claude_swap.paths`` roots — regardless of which thread performs it.
+``ccswap.paths`` roots — regardless of which thread performs it.
 """
 from __future__ import annotations
 
@@ -31,8 +31,8 @@ from pathlib import Path
 
 import pytest
 
-from claude_swap import paths, session
-from claude_swap.models import Platform
+from ccswap import cache, paths, session, update_check
+from ccswap.models import Platform
 from tests import conftest
 
 
@@ -64,7 +64,7 @@ def _remove_our_marker(marker: Path) -> None:
 def test_control_b_and_c_real_store_write_is_refused(monkeypatch):
     """CONTROL B (main thread) and CONTROL C (a thread that outlives its
     own test's isolation, the case that actually matters) both attempt a
-    write under the REAL ``claude_swap.paths.get_backup_root()`` and must
+    write under the REAL ``ccswap.paths.get_backup_root()`` and must
     both be refused — never silently succeed, never silently no-op.
 
     ``monkeypatch.undo()`` reverses the autouse ``_isolate_real_home``
@@ -74,7 +74,7 @@ def test_control_b_and_c_real_store_write_is_refused(monkeypatch):
     unpatched ``$HOME``/``Path.home()`` for the rest of this test body —
     exactly the state a thread sees after its own test's teardown has run.
     """
-    from claude_swap.exceptions import ClaudeSwitchError  # noqa: F401  (sanity import only)
+    from ccswap.exceptions import ClaudeSwitchError  # noqa: F401  (sanity import only)
 
     marker_name = ".cswap-test-real-store-guard-probe-DELETE-ME"
 
@@ -431,7 +431,7 @@ def test_frozen_specs_include_the_ambient_xdg_override_backup_root(
     a machine where it's exported OUTSIDE $HOME, the real account store lives
     at the override path and this snapshot never included it — the defaults
     snapshot alone is not enough. The frozen set must ALSO contain the root
-    `claude_swap.paths` resolves to under the environment as it actually is."""
+    `ccswap.paths` resolves to under the environment as it actually is."""
     home = tmp_path / "home"
     home.mkdir()
     xdg = tmp_path / "xdg-outside-home"  # deliberately NOT under `home`
@@ -574,8 +574,8 @@ def test_arbitrary_claude_config_dir_is_not_dropped_by_the_hint_prefilter(
         # while Linux/macOS passed, because their tmp roots do not collide.
         #
         # Unfreezing the specs first is the fix rather than catching the
-        # exception: the guard must stay armed for the assertion above, and a
-        # bare `except Exception` in cleanup is how a real refusal gets hidden.
+        # exception: the guard must stay armed for the assertion above, and an
+        # `except BaseException` in cleanup is how a real refusal gets hidden.
         monkeypatch.undo()
         shutil.rmtree(root_dir, ignore_errors=True)
 
@@ -761,6 +761,31 @@ def test_mkdir_exist_ok_true_does_not_swallow_the_refusal(
         (stand_in_root / "sequence.json").write_text("{}", encoding="utf-8")
 
 
+def test_a_broad_except_exception_does_not_swallow_the_refusal(
+    tmp_path: Path, monkeypatch
+):
+    """``except Exception`` is the containment src uses most, and it ate the
+    refusal the way ``except OSError`` once did: the guard fired, the caller
+    absorbed it and carried on. Narrowing those in src is refused (the consume
+    paths' last defence), so the refusal must not be an ``Exception`` at all."""
+    stand_in_root = tmp_path / "claude-swap"
+    monkeypatch.setattr(conftest, "_REAL_STORE_SPECS", ((stand_in_root, True),))
+
+    with pytest.raises(conftest.RealStoreWriteBlocked):
+        try:
+            (stand_in_root / "sequence.json").write_text("{}", encoding="utf-8")
+        except Exception:
+            pass
+
+
+def test_the_update_check_cache_path_is_not_the_frozen_real_cache():
+    """``update_check.CACHE_PATH`` is frozen at import, so ``temp_home``
+    never redirected it: ``main()`` tried to write the REAL
+    ``<backup root>/cache`` whenever it was stale, and ``check_for_update``'s
+    own ``except Exception`` hid the refusal."""
+    assert update_check.CACHE_PATH.parent != cache.CACHE_DIR
+
+
 def test_a_relative_candidate_that_already_carries_a_hint_is_still_joined(
     tmp_path, monkeypatch
 ):
@@ -848,7 +873,7 @@ def test_c0_a_scratch_home_still_protects_the_os_account_home_store(monkeypatch,
     # fallback the third snapshot depends on. Restore the real
     # `Path.home` for this test -- $HOME stays scratch, which is the
     # condition under test.
-    from claude_swap import macos_keychain
+    from ccswap import macos_keychain
 
     monkeypatch.setattr(Path, "home", _REAL_PATH_HOME)
     assert (

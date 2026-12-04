@@ -13,6 +13,8 @@ ccswap run 2 --require-session   # refuse rather than run plain claude if 2 is t
 Sessions use your normal `~/.claude` setup (settings, CLAUDE.md, skills, MCP servers, etc.), but each account keeps its own chat history — pass `--share-history` if you want your accounts to continue the same conversations, or `ccswap config set run.shareHistory on` to make that the default (`--no-share-history` overrides it; Windows warns and keeps per-account history).
 
 Running the account that is already your default login launches plain `claude` on that login instead of a session (a second copy of the active credential would go stale). Scripts that need the isolation guaranteed can pass `--require-session`, which refuses in that case instead.
+
+ccswap writes its own launch notices to stderr, so stdout carries only what claude prints: `ccswap run 2 -- -p "…" --output-format json | jq` works.
   
 A session refreshes its own copy of the account's token, so once it exits, the credential it rotated is captured back into the account's stored backup before a switch or usage check uses that backup. While a session is still running, `ccswap switch` refuses to move the default login onto its account if the stored backup has already fallen behind (activating it could only fail); exit the session first, or pick another account. While a session runs, its account's usage is read with the session's own credential and never refreshed by ccswap; a read the server refuses shows as token expired, and is not requested again, until the session renews the credential on its next call.
 
@@ -36,6 +38,8 @@ Bind a directory to an account, and a bare `ccswap run` there launches that acco
 ```bash
 ccswap map 2 ~/work/client-app   # map a directory to account 2
 ccswap map user@example.com      # map the current directory
+ccswap map 4,1 ~/work/client-app # prefer 4, fall back to 1 (see below)
+ccswap map --add 1 ~/work/client-app   # append a fallback to an existing mapping
 ccswap map                       # list mappings
 ccswap unmap ~/work/client-app   # remove one (defaults to current directory)
 
@@ -43,4 +47,16 @@ cd ~/work/client-app/src
 ccswap run                       # → account 2, session mode
 ```
 
+A mapping can hold several accounts in order. `ccswap run` picks the first one with room: under the autoswitch thresholds for the 5h and weekly windows (the same check `run.autoPick` uses), and not disabled. If all are over, it takes the one with the most headroom, as `switch --strategy best` ranks. Unknown usage counts as room, so with no usage data the first account wins. When the pick isn't the first, `ccswap run` prints which account it chose and why. `ccswap unmap` removes the whole path mapping. Mappings from older versions (one account) keep working. Mapping is Claude-only today; Codex and Antigravity have no per-directory mapping.
+
 Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `ccswap run` just launches plain `claude` with your default login. Mappings are per-machine (not part of `ccswap export`) and are cleaned up when their account is removed.
+
+## Spread parallel sessions across accounts
+
+Turn on `ccswap config set run.autoPick on` and a bare `ccswap run` in an unmapped directory starts on the least busy account instead of plain `claude`. Mappings still win. The pick runs on cached usage only, so launch stays fast:
+
+1. Accounts at or over the autoswitch threshold in any gated window are skipped, as are disabled and broken ones.
+2. The account with the fewest live sessions goes first. Session-mode sessions count on their own account, and plain `claude` processes on the default login count on the active account.
+3. Ties go to the account with the most headroom, then to the lowest slot. Accounts with unknown usage rank after known ones.
+
+ccswap prints one line first, for example `ccswap run: picked account 2 (x@y), 0 live sessions, 31% used`. If the pick is the active default login it runs plain `claude` there, as `ccswap run <n>` does. If no account has room, you get plain `claude` on the default login and a note saying so.

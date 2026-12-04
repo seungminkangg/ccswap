@@ -1,26 +1,42 @@
-# ccswap (Claude Codex Swap)
+<p align="center">
+  <img src="https://raw.githubusercontent.com/errhythm/ccswap/main/assets/ccswap-logo.png" width="112" alt="ccswap logo: two Cs joined into one loop, 30% filled like a loading ring, on a deep green tile">
+</p>
 
-[![CI](https://github.com/errhythm/ccswap/actions/workflows/ci.yml/badge.svg)](https://github.com/errhythm/ccswap/actions/workflows/ci.yml)
-[![PyPI](https://img.shields.io/pypi/v/ccswap.svg)](https://pypi.org/project/ccswap/)
-[![Python versions](https://img.shields.io/pypi/pyversions/ccswap.svg)](https://pypi.org/project/ccswap/)
-[![Downloads](https://img.shields.io/pypi/dm/ccswap.svg)](https://pypi.org/project/ccswap/)
-[![License](https://img.shields.io/pypi/l/ccswap.svg)](https://github.com/errhythm/ccswap/blob/main/LICENSE)
-[![GitHub stars](https://img.shields.io/github/stars/errhythm/ccswap?style=social)](https://github.com/errhythm/ccswap)
+<h1 align="center">ccswap</h1>
 
 > **Fork note.** This is a fork of [errhythm/ccswap](https://github.com/errhythm/ccswap) that adds a Codex desktop restart around Codex switches (`codex.restartDesktop`, macOS), an opt-in continuation of threads the usage limit stopped (`codex.resumeAfterRestart`), and setup-token usage via Claude Code's `/usage`. Install it with `uv tool install --managed-python --with rumps git+https://github.com/seungminkangg/ccswap@main` (a managed Python so the menu bar icon draws); `ccswap upgrade` then follows this fork.
 
-Multi-account and usage manager for Claude Code, OpenAI Codex and Antigravity. Save multiple logins, check their quota windows, and manage them from one dashboard. Claude Code and Codex also support automatic switching.
+<p align="center">Multi-account and usage manager for Claude Code, Codex and Antigravity.</p>
 
-<img src="https://raw.githubusercontent.com/errhythm/ccswap/main/assets/tui-watch.png" width="760" alt="ccswap watch: live usage bars for every Claude Code and Codex account, with reset times and the active account marked">
+<p align="center">
+  <a href="https://pypi.org/project/ccswap/"><img src="https://img.shields.io/pypi/v/ccswap?label=PyPI&labelColor=173F33&color=4FA67B" alt="PyPI version"></a>
+  <a href="https://pypi.org/project/ccswap/"><img src="https://img.shields.io/pypi/pyversions/ccswap?label=Python&labelColor=173F33&color=4FA67B" alt="Python versions"></a>
+  <a href="https://pypi.org/project/ccswap/"><img src="https://img.shields.io/pypi/dm/ccswap?label=Downloads&labelColor=173F33&color=4FA67B" alt="Monthly downloads"></a>
+  <a href="https://github.com/errhythm/ccswap/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/errhythm/ccswap/ci.yml?branch=main&label=CI&labelColor=173F33&color=4FA67B" alt="CI status"></a>
+  <a href="https://github.com/errhythm/ccswap/blob/main/LICENSE"><img src="https://img.shields.io/pypi/l/ccswap?label=License&labelColor=173F33&color=4FA67B" alt="License"></a>
+  <br>
+  <img src="https://img.shields.io/badge/macOS%20%7C%20Linux%20%7C%20Windows-4FA67B?label=Runs%20on&labelColor=173F33" alt="Runs on macOS, Linux and Windows">
+  <a href="https://www.raycast.com/errhythm/ccswap"><img src="https://img.shields.io/badge/Raycast-Store-4FA67B?labelColor=173F33&logo=raycast&logoColor=white" alt="Raycast Store"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/errhythm/ccswap#quick-start">Install</a> ·
+  <a href="https://github.com/errhythm/ccswap/blob/main/docs/commands.md">Commands</a> ·
+  <a href="https://github.com/errhythm/ccswap/blob/main/docs/auto-switching.md">Auto-switching</a> ·
+  <a href="https://github.com/errhythm/ccswap#raycast-extension">Raycast</a> ·
+  <a href="https://github.com/errhythm/ccswap#documentation">Docs</a>
+</p>
+
+<p align="center"><img src="https://raw.githubusercontent.com/errhythm/ccswap/main/assets/tui-dashboard.png" width="760" alt="ccswap dashboard: usage bars for every Claude Code, Codex and Antigravity account, with what auto-switch does next and the recent switches beside them"></p>
 
 ## What it does
 
 - Keeps several Claude Code and Codex CLI logins side by side and switches the active one with `ccswap switch 2` or `ccswap codex switch 2`.
-- Shows every account's 5-hour, 7-day and Codex weekly usage with reset times in `ccswap list`.
+- Shows every account's 5-hour, 7-day and Codex weekly usage with reset times in `ccswap list`. A `last read 2h ago (http-429)` line above an account's numbers means its latest check failed, and a row reading `?   reset <time>` (a bare `?` in the menu bar) is a window that has reset since the numbers were read.
 - `ccswap auto` switches to the account with the most quota left once the active one crosses 90%, before the rate limit hits.
 - `ccswap run 2` starts Claude Code as account 2 in one terminal only, so two accounts work in parallel.
 - A full-screen dashboard (`ccswap`) on macOS, Linux and Windows, and an optional macOS menu bar app.
-- A Raycast extension that lists accounts with their usage and switches with one keystroke.
+- A [Raycast extension](https://www.raycast.com/errhythm/ccswap) that lists accounts with their usage and switches with one keystroke.
 - `--json` output and exit codes for scripts and cron.
 
 ## Quick start
@@ -40,7 +56,7 @@ ccswap auto       # or let it switch for you before a limit is hit
 
 Codex accounts work the same way: run `codex login`, then `ccswap codex add`.
 
-For personal Google Antigravity accounts, sign in with `agy`, then run `ccswap agy add`. Use `ccswap agy usage` for every quota group and `ccswap agy switch 2` to change the shared login. Existing CLI, App and IDE sessions may need a restart. [Antigravity accounts](docs/antigravity.md)
+For personal Google Antigravity accounts, sign in with `agy`, then run `ccswap agy add`. Use `ccswap agy usage` for every quota group and `ccswap agy switch 2` to change the shared login. Set `ccswap config set autoswitch.antigravity true` and `ccswap auto` switches it for you on the Gemini quota. Existing CLI, App and IDE sessions may need a restart. [Antigravity accounts](docs/antigravity.md)
 
 You usually don't need to restart Claude Code after a switch. Codex always needs one. See [restarts](https://github.com/errhythm/ccswap/blob/main/docs/how-it-works.md#restarts-and-session-behavior).
 
@@ -60,7 +76,16 @@ Optional [five-hour window warming](docs/auto-switching.md#optional-five-hour-wi
 
 **Codex desktop.** `ccswap config set codex.restartDesktop true` makes every Codex switch quit the idle Codex desktop app and reopen it on the new login; a busy app is left alone until it goes idle. [Codex desktop restart](docs/codex.md#codex-desktop-restart-macos-codexrestartdesktop)
 
-**Dashboard and menu bar.** Run `ccswap` for the dashboard, or `ccswap watch` for the live monitor above. On macOS, `ccswap menubar --install-service` keeps a menu bar app running at login. [Dashboard and menu bar](https://github.com/errhythm/ccswap/blob/main/docs/dashboard.md)
+**Dashboard.** Run `ccswap` for the dashboard above, or `ccswap watch` for a live usage monitor. [Dashboard and menu bar](https://github.com/errhythm/ccswap/blob/main/docs/dashboard.md)
+
+**Menu bar (macOS).** `ccswap menubar` puts every provider's usage one click away: switch or add accounts, pick a switch strategy, turn auto-switch on and change settings from the popover. `ccswap menubar --install-service` starts it at login. It needs the extra: `uv tool install --force "ccswap[menubar]"`. Prefer a plain text menu? Set `menubar.style` to `classic`.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/errhythm/ccswap/main/assets/menubar-popover.png" width="360" alt="ccswap menu bar popover: Claude Code, Codex and Antigravity cards, each with a usage ring and a Switch button per account">
+  <img src="https://raw.githubusercontent.com/errhythm/ccswap/main/assets/menubar-popover-claude.png" width="360" alt="ccswap menu bar popover on the Claude Code tab: the active account's 5-hour and weekly usage, and a Switch account card with Best, Next available and Consume first strategies">
+</p>
+
+**Quota in T3 Code.** `ccswap hub install` runs a small read-only server at login that speaks CLIProxyAPI's management API. In T3 Code, add a CLIProxyAPI hub with the URL `http://127.0.0.1:8317` and the key from `ccswap hub key`, and every ccswap account shows its quota there. No token leaves ccswap. [T3 Code hub](docs/hub.md)
 
 **Inside Claude Code.** An optional statusline and a `/ccswap` pane, both off until you turn them on. [Statusline and mod](https://github.com/errhythm/ccswap/blob/main/docs/statusline-and-mod.md)
 
@@ -72,10 +97,12 @@ Optional [five-hour window warming](docs/auto-switching.md#optional-five-hour-wi
 - [Codex accounts](https://github.com/errhythm/ccswap/blob/main/docs/codex.md)
 - [Antigravity accounts](docs/antigravity.md)
 - [Dashboard and menu bar](https://github.com/errhythm/ccswap/blob/main/docs/dashboard.md)
+- [T3 Code hub](docs/hub.md): show ccswap quota in T3 Code as a CLIProxyAPI hub
 - [Statusline and mod](https://github.com/errhythm/ccswap/blob/main/docs/statusline-and-mod.md)
 - [Configuration, backup and sharing](https://github.com/errhythm/ccswap/blob/main/docs/configuration.md)
 - [JSON output for scripting](https://github.com/errhythm/ccswap/blob/main/docs/json.md)
 - [How it works](https://github.com/errhythm/ccswap/blob/main/docs/how-it-works.md): restarts, credential handling, where data is stored
+- [Privacy and usage stats](docs/privacy.md): what the opt-in usage stats send, and how to turn them off
 
 ## Agent skill
 
@@ -89,7 +116,11 @@ npx skills add errhythm/ccswap --skill ccswap-orchestration
 
 The extension in `raycast/` adds two commands. **Show Accounts** lists every Claude Code and Codex account with its 5-hour and 7-day usage. Enter switches to the selected account and ⌘B switches to the one with the most quota left. **Switch to Best Account** does the same for Claude Code without opening a window.
 
-It runs this CLI, so install ccswap first. Until it is in the Raycast Store, load it from a clone:
+It runs this CLI, so install ccswap first, then install the extension from the Raycast Store:
+
+<a title="Install ccswap Raycast Extension" href="https://www.raycast.com/errhythm/ccswap"><img src="https://www.raycast.com/errhythm/ccswap/install_button@2x.png?v=1.1" height="64" alt="Install ccswap from the Raycast Store" style="height: 64px;"></a>
+
+Or open Raycast, run **Store**, and search for `ccswap`. To run an unreleased build from a clone instead:
 
 ```bash
 git clone https://github.com/errhythm/ccswap && cd ccswap/raycast
@@ -107,12 +138,14 @@ ccswap purge          # remove all ccswap data, then:
 uv tool uninstall ccswap    # or: pipx uninstall ccswap
 ```
 
+To stay on the 0.x series (before the 1.0 redesign): `uv tool install --force "ccswap<1"` (or `pipx install --force "ccswap<1"`).
+
 From source: `git clone https://github.com/errhythm/ccswap.git && cd ccswap && uv sync && uv run ccswap help`.
 
 ## Requirements
 
 - Python 3.12+
-- Claude Code and/or Codex CLI
+- Claude Code, Codex CLI and/or Antigravity
 - A file-backed login for managed Codex accounts
 
 ## Support
@@ -121,6 +154,8 @@ If ccswap saved you from a rate limit, a ⭐ on [GitHub](https://github.com/errh
 
 ## License and credits
 
-`ccswap` began as a fork of [claude-swap (`cswap`)](https://github.com/realiti4/claude-swap) by Onur Cetinkol, and still carries the original MIT license and credit for that. Since then it's grown into its own project: no more tracking upstream, no `cswap` compatibility, its own package and release line, and adds Codex support. It's MIT-licensed too, so fork it, file issues, send PRs — whatever's useful to you.
+`ccswap` began as a fork of [claude-swap (`cswap`)](https://github.com/realiti4/claude-swap) by Onur Cetinkol, and still carries the original MIT license and credit for that. Since then it's grown into its own project: no more tracking upstream, no `cswap` compatibility, its own package and release line, and Codex and Antigravity support. It's MIT-licensed too, so fork it, file issues, send PRs, whatever's useful to you.
 
-MIT. This fork retains the original project's copyright and license notice; see [LICENSE](https://github.com/errhythm/ccswap/blob/main/LICENSE). Upstream: [realiti4/claude-swap](https://github.com/realiti4/claude-swap).
+[LICENSE](https://github.com/errhythm/ccswap/blob/main/LICENSE) keeps Onur Cetinkol's original copyright notice next to ccswap's.
+
+The Claude, Codex and Antigravity logos in the menu bar belong to Anthropic, OpenAI and Google. ccswap uses them only to show which provider an account belongs to and isn't affiliated with any of them. Sources are in [provider logos](https://github.com/errhythm/ccswap/blob/main/docs/provider-logos.md).

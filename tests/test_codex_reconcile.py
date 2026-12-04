@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from claude_swap import codex_session as cs
-from claude_swap.codex import CodexAccountSwitcher
-from claude_swap.locking import FileLock
+from ccswap import codex_session as cs
+from ccswap.codex import CodexAccountSwitcher
+from ccswap.locking import FileLock
 from tests.test_codex_session import auth
 
 
@@ -19,6 +19,7 @@ def custody(tmp_path):
     source.mkdir()
     switcher = CodexAccountSwitcher.__new__(CodexAccountSwitcher)
     switcher.backup_dir = root
+    switcher.provider_dir = root / "codex"
     switcher.codex_home = source
     switcher.credentials_dir = root / "codex" / "credentials"
     switcher.sequence_file = root / "codex" / "sequence.json"
@@ -28,7 +29,8 @@ def custody(tmp_path):
     switcher.credentials_dir.mkdir()
     cs._session_write(root, switcher._credential_path("1"), baseline)
     cs._session_write(root, switcher.sequence_file, {
-        "accounts": {"1": {"email": "user@example.org", "accountId": "workspace"}},
+        "accounts": {"1": {"email": "user@example.org", "accountId": "workspace",
+                           "usageGeneration": "a" * 32}},
     })
     return switcher, home, baseline
 
@@ -53,7 +55,7 @@ def snapshot(custody):
 def test_session_home_case_uses_native_path_semantics(custody, monkeypatch):
     import os
     from types import SimpleNamespace
-    from claude_swap import process_detection
+    from ccswap import process_detection
 
     switcher, home, _ = custody
     manifest_path = home / ".ccswap-session.json"

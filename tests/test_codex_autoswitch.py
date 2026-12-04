@@ -7,11 +7,14 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-from claude_swap.autoswitch import TickOutcome
-from claude_swap.codex_autoswitch import CodexAutoSwitchEngine
-from claude_swap.models import AccountSnapshot, AccountsSnapshot
-from claude_swap.settings import AutoSwitchSettings
-from claude_swap.usage_store import UsageEntry
+import pytest
+
+from ccswap.agy_autoswitch import AgyAutoSwitchEngine
+from ccswap.autoswitch import ErrorEvent, TickOutcome
+from ccswap.codex_autoswitch import CodexAutoSwitchEngine
+from ccswap.models import AccountSnapshot, AccountsSnapshot
+from ccswap.settings import AutoSwitchSettings
+from ccswap.usage_store import UsageEntry
 
 
 def _account(number: str, pct: float, *, active: bool = False) -> AccountSnapshot:
@@ -53,7 +56,7 @@ class FakeCodexSwitcher:
 def test_switches_to_the_healthiest_candidate_and_records_restart_warning(
     tmp_path, monkeypatch
 ):
-    monkeypatch.setattr("claude_swap.codex.is_codex_running", lambda: True)
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: True)
     switcher = FakeCodexSwitcher(
         tmp_path, (_account("1", 95, active=True), _account("2", 20))
     )
@@ -74,7 +77,7 @@ def test_switches_to_the_healthiest_candidate_and_records_restart_warning(
 
 
 def test_records_next_launch_warning_when_codex_is_not_running(tmp_path, monkeypatch):
-    monkeypatch.setattr("claude_swap.codex.is_codex_running", lambda: False)
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
     switcher = FakeCodexSwitcher(
         tmp_path, (_account("1", 95, active=True), _account("2", 20))
     )
@@ -143,7 +146,7 @@ def test_session_candidate_is_not_switchable(tmp_path):
 
 
 def test_final_custody_rejection_is_not_retried(tmp_path, monkeypatch):
-    from claude_swap.exceptions import SwitchError
+    from ccswap.exceptions import SwitchError
 
     switcher = FakeCodexSwitcher(tmp_path, (
         _account('1', 100, active=True), _account('2', 10), _account('3', 20),
@@ -179,7 +182,7 @@ def _weekly_account(number, pct, reset, *, active=False, weekly_pct=20):
 
 
 def test_per_window_gates_trigger_and_keep_absolute_poll_headroom(tmp_path, monkeypatch):
-    monkeypatch.setattr("claude_swap.codex.is_codex_running", lambda: False)
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
     for window in ("5h", "7d"):
         switcher = FakeCodexSwitcher(tmp_path, (
             _weekly_account("1", 75 if window == "5h" else 20, 3000,
@@ -217,7 +220,7 @@ def test_proactive_candidate_must_clear_each_gate(tmp_path):
 
 
 def test_consume_first_below_threshold_switches_even_with_less_headroom(tmp_path, monkeypatch):
-    monkeypatch.setattr("claude_swap.codex.is_codex_running", lambda: False)
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
     switcher = FakeCodexSwitcher(tmp_path, (
         _weekly_account("1", 20, 3000, active=True),
         _weekly_account("2", 60, 2000),
@@ -291,7 +294,7 @@ def test_consume_first_obeys_cooldown(tmp_path):
 
 
 def test_consume_first_ranks_future_weekly_resets_before_headroom(tmp_path, monkeypatch):
-    monkeypatch.setattr("claude_swap.codex.is_codex_running", lambda: False)
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
     for active_pct in (95, 100):
         for unknown_reset in (None, 900):
             switcher = FakeCodexSwitcher(tmp_path, (
@@ -311,7 +314,7 @@ def test_consume_first_ranks_future_weekly_resets_before_headroom(tmp_path, monk
 
 
 def test_consume_first_dry_run_does_not_write_state(tmp_path, monkeypatch):
-    monkeypatch.setattr("claude_swap.codex.is_codex_running", lambda: False)
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
     switcher = FakeCodexSwitcher(tmp_path, (
         _weekly_account("1", 20, 3000, active=True),
         _weekly_account("2", 30, 2000),
@@ -346,7 +349,7 @@ def test_consume_first_rechecks_cooldown_under_lock(tmp_path, monkeypatch):
 
 
 def test_consume_first_unknown_resets_fall_back_to_headroom(tmp_path, monkeypatch):
-    monkeypatch.setattr("claude_swap.codex.is_codex_running", lambda: False)
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
     switcher = FakeCodexSwitcher(tmp_path, (
         _weekly_account("1", 100, 3000, active=True),
         _weekly_account("2", 60, None),
@@ -393,7 +396,7 @@ def test_below_threshold_detail_without_overrides_keeps_historical_text(tmp_path
 
 
 def test_best_ranks_candidates_by_distance_to_their_gates(tmp_path, monkeypatch):
-    monkeypatch.setattr("claude_swap.codex.is_codex_running", lambda: False)
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
     switcher = FakeCodexSwitcher(tmp_path, (
         _weekly_account("1", 95, 3000, active=True),
         _weekly_account("2", 10, 2000, weekly_pct=40),
@@ -432,9 +435,10 @@ def test_at_limit_does_not_bounce_to_an_account_above_the_threshold(tmp_path):
     switcher = FakeCodexSwitcher(
         tmp_path, (_account("1", 100, active=True), _account("2", 98))
     )
+    switcher.restart_desktop = True  # a restart is what the rule saves
     events = []
     engine = CodexAutoSwitchEngine(
-        switcher, AutoSwitchSettings(threshold=90), events.append, clock=lambda: 1000
+        switcher, AutoSwitchSettings(threshold=90), events.append, clock=lambda: 1000, dry_run=True
     )
 
     assert engine.tick() is TickOutcome.BLOCKED
@@ -481,7 +485,7 @@ def test_a_hand_switch_is_adopted_once_its_account_is_usable(tmp_path):
 
 
 def test_codex_threshold_overrides_the_claude_weekly_gate(tmp_path, monkeypatch):
-    monkeypatch.setattr("claude_swap.codex.is_codex_running", lambda: False)
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
 
     def tick(**gates):
         switcher = FakeCodexSwitcher(tmp_path, (
@@ -496,3 +500,145 @@ def test_codex_threshold_overrides_the_claude_weekly_gate(tmp_path, monkeypatch)
 
     assert tick() is TickOutcome.NO_ACTION  # 92% < Claude's 98% weekly gate
     assert tick(codex_threshold=90) is TickOutcome.SWITCHED
+
+
+def test_stop_before_run_loop_is_not_lost(tmp_path):
+    switcher = FakeCodexSwitcher(tmp_path, (_account("1", 10, active=True),))
+    engine = CodexAutoSwitchEngine(
+        switcher, AutoSwitchSettings(), lambda e: None, clock=lambda: 1_000
+    )
+    engine.stop()
+    assert engine.run_loop() == 0  # returns at once instead of ticking forever
+    assert switcher.fetches == []
+
+
+@pytest.mark.parametrize("engine_cls, provider", [
+    (CodexAutoSwitchEngine, "codex"),
+    (AgyAutoSwitchEngine, "agy"),
+])
+def test_engine_notifies_with_its_provider(tmp_path, engine_cls, provider):
+    from ccswap.settings import set_setting
+
+    set_setting(tmp_path, "notify.command", "true")
+    # Antigravity keeps its accounts in <root>/agy; settings.json is in <root>.
+    backup_dir = tmp_path / "agy" if provider == "agy" else tmp_path
+    backup_dir.mkdir(exist_ok=True)
+    switcher = FakeCodexSwitcher(backup_dir, (_account("1", 95, active=True),))
+    engine = engine_cls(switcher, AutoSwitchSettings(), lambda _e: None)
+    sent: list = []
+    engine._notifier._runner = lambda cmd, payload, env: sent.append(
+        (env["CCSWAP_PROVIDER"], json.loads(payload)["provider"])
+    ) or 0
+    engine._notifier._background = False
+    engine._emit(ErrorEvent(message="boom"))
+    assert sent == [(provider, provider)]
+    assert engine_cls(switcher, AutoSwitchSettings(), lambda _e: None, dry_run=True)._notifier is None
+
+
+def _standby(account: AccountSnapshot) -> AccountSnapshot:
+    return replace(account, standby=True)
+
+
+def _tick(tmp_path, accounts, monkeypatch, **settings):
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
+    switcher = FakeCodexSwitcher(tmp_path, accounts)
+    events = []
+    engine = CodexAutoSwitchEngine(
+        switcher, AutoSwitchSettings(**settings), events.append, clock=lambda: 1000
+    )
+    return engine.tick(), switcher, events
+
+
+def test_standby_loses_to_a_regular_account_that_has_more_room(tmp_path, monkeypatch):
+    outcome, switcher, _ = _tick(tmp_path, (
+        _account("1", 95, active=True), _account("2", 60), _standby(_account("3", 5)),
+    ), monkeypatch)
+    assert outcome is TickOutcome.SWITCHED
+    assert switcher.switched_to == ["2"]
+
+
+def test_standby_loses_under_consume_first_even_when_it_resets_sooner(tmp_path, monkeypatch):
+    outcome, switcher, _ = _tick(tmp_path, (
+        _weekly_account("1", 95, 4000, active=True),
+        _weekly_account("2", 60, 3000),
+        _standby(_weekly_account("3", 5, 2000)),
+    ), monkeypatch, strategy="consume-first")
+    assert outcome is TickOutcome.SWITCHED
+    assert switcher.switched_to == ["2"]
+
+
+def test_standby_is_chosen_when_every_regular_account_is_over_its_line(tmp_path, monkeypatch):
+    for strategy in ("best", "consume-first"):
+        (tmp_path / strategy).mkdir()  # own state file, so no cooldown carries over
+        outcome, switcher, _ = _tick(tmp_path / strategy, (
+            _weekly_account("1", 95, 4000, active=True),
+            _weekly_account("2", 95, 3000),
+            _standby(_weekly_account("3", 20, 5000)),
+        ), monkeypatch, strategy=strategy)
+        assert outcome is TickOutcome.SWITCHED
+        assert switcher.switched_to == ["3"]
+
+
+def test_regular_account_with_room_beats_standby_at_the_limit_escape(tmp_path, monkeypatch):
+    # A regular account over its line but with room still outranks a healthier standby.
+    outcome, switcher, _ = _tick(tmp_path, (
+        _account("1", 100, active=True), _account("2", 96), _standby(_account("3", 30)),
+    ), monkeypatch)
+    assert outcome is TickOutcome.SWITCHED
+    assert switcher.switched_to == ["2"]
+
+
+# (active, 2, 3) as (pct, weekly reset) at clock 1000, and main's pick per strategy.
+_NO_STANDBY_CASES = {
+    "at-limit": (((100, 4000), (96, 2000), (30, 5000)), {"best": "3", "consume-first": "2"}),
+    "proactive": (((96, 4000), (60, 3000), (20, 5000)), {"best": "3", "consume-first": "2"}),
+    "below-line": (((50, 4000), (40, 2000), (10, 5000)), {"best": None, "consume-first": "2"}),
+}
+
+
+@pytest.mark.parametrize("strategy", ["best", "consume-first"])
+@pytest.mark.parametrize("case", sorted(_NO_STANDBY_CASES))
+def test_no_standby_flags_pick_exactly_what_main_picks(tmp_path, monkeypatch, case, strategy):
+    from tests.test_agy_autoswitch import FakeAgySwitcher, NOW, _account as agy_account, _usage, _engine
+
+    rows, picks = _NO_STANDBY_CASES[case]
+    expected = [picks[strategy]] if picks[strategy] else []
+    _, switcher, _ = _tick(tmp_path, tuple(
+        _weekly_account(str(n), pct, reset, active=n == 1) for n, (pct, reset) in enumerate(rows, 1)
+    ), monkeypatch, strategy=strategy)
+    assert switcher.switched_to == expected
+    agy = FakeAgySwitcher(tmp_path / "agy", tuple(
+        agy_account(str(n), _usage(pct, weekly_reset=NOW + reset), active=n == 1)
+        for n, (pct, reset) in enumerate(rows, 1)
+    ))
+    _engine(agy, [], strategy=strategy).tick()
+    assert agy.switched_to == expected
+
+
+def test_consume_first_never_nudges_a_healthy_regular_account_onto_standby(tmp_path, monkeypatch):
+    outcome, switcher, events = _tick(tmp_path, (
+        _weekly_account("1", 20, 4000, active=True),
+        _standby(_weekly_account("2", 5, 2000)),
+    ), monkeypatch, strategy="consume-first")
+    assert outcome is not TickOutcome.SWITCHED
+    assert not switcher.switched_to
+
+
+def test_active_standby_is_not_pushed_back_while_below_its_line(tmp_path, monkeypatch):
+    outcome, switcher, _ = _tick(tmp_path, (
+        _standby(_account("1", 50, active=True)), _account("2", 5),
+    ), monkeypatch)
+    assert outcome is TickOutcome.NO_ACTION
+    assert not switcher.switched_to
+
+
+def test_agy_engine_shares_the_standby_ordering(tmp_path):
+    from tests.test_agy_autoswitch import FakeAgySwitcher, _account as agy_account, _usage, _engine
+
+    switcher = FakeAgySwitcher(tmp_path, (
+        agy_account("1", _usage(99.8, 12), active=True),
+        replace(agy_account("2", _usage(1, 1)), standby=True),
+        agy_account("3", _usage(60, 1)),
+    ))
+    assert _engine(switcher, [], strategy="best").tick() is TickOutcome.SWITCHED
+    assert switcher.switched_to == ["3"]

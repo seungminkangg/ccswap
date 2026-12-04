@@ -45,13 +45,51 @@ Every Claude payload carries a `schemaVersion` (currently `1`); on a handled err
 
 A row carries an additive `loginExpiresAt` (ISO-8601 UTC) when the stored login records when its refresh token expires, which is the moment the slot will need a fresh `/login` and `ccswap add --slot N`; a script can warn a few days ahead instead of discovering `relogin_required`. Absent when Claude Code recorded no such date for that login.
 
-Usage is served from a per-account cache: when the usage API is briefly unreachable, the last-known numbers are shown instead of nothing (the human view marks them with their age, e.g. `· 2m ago`). Rows with decision-trusted usage carry additive `usageFetchedAt`/`usageAgeSeconds` fields telling you how old the measurement is. Whenever `usage` is null but a last-known measurement exists — data too old to drive a decision (`usageStatus` stays `unavailable`), or a row in a non-`ok` state such as `token_expired` — additive `lastGoodUsage`/`lastGoodFetchedAt`/`lastGoodAgeSeconds` fields preserve the human display without making the account actionable. When `usage` is null and nothing else explains it (`usageStatus` is `unavailable`), an additive `usageError` names the last fetch failure by kind (e.g. `http-429`, `timeout`) and, while the cache is backing off from it, `usageRetryAt` gives the time of the next attempt. These fields apply to list rows and the managed active row from `status --json`. An account held out of rotation with `ccswap disable` carries an additive `"disabled": true` on its row (absent otherwise).
+Usage is served from a per-account cache: when the usage API is briefly unreachable, the last-known numbers are shown instead of nothing (the human view heads them with their age and the failure, e.g. `last read 6m ago (timeout)`). A window's `pct` is the figure as last read: once its `resetsAt` has passed, that figure describes the window that ended. The human views print `?` for it with the reset time, the menu bar popover's `windows[]` carry a null `pct`, and `list --json` is unchanged. Rows with decision-trusted usage carry additive `usageFetchedAt`/`usageAgeSeconds` fields telling you how old the measurement is. Whenever `usage` is null but a last-known measurement exists — data too old to drive a decision (`usageStatus` stays `unavailable`), or a row in a non-`ok` state such as `token_expired` — additive `lastGoodUsage`/`lastGoodFetchedAt`/`lastGoodAgeSeconds` fields preserve the human display without making the account actionable. When `usage` is null and nothing else explains it (`usageStatus` is `unavailable`), an additive `usageError` names the last fetch failure by kind (e.g. `http-429`, `timeout`) and, while the cache is backing off from it, `usageRetryAt` gives the time of the next attempt. Claude rows also carry the refresh schedule whatever their `usageStatus`, so a dashboard can explain old data instead of polling harder: `usageNextPollAt` is when ccswap will next fetch that account's usage, `usageLast429At` is the last time the usage endpoint answered `429`, and `usageBackoffUntil` is when a live failure backoff ends (the same time as `usageRetryAt` when both appear). All three are ISO-8601 UTC and absent when the cache has no value. These fields apply to list rows and the managed active row from `status --json`. An account held out of rotation with `ccswap disable` carries an additive `"disabled": true` on its row (absent otherwise). Every account row of every provider, and the managed `active` row of Claude's `status --json`, carries an additive `"standby": true|false`, set by `ccswap standby` (`ccswap codex standby`, `ccswap agy standby`).
 
 An account row also carries an additive `alias` field once one is set with `ccswap alias` (e.g. `"alias": "dev"`); accounts without one simply omit the key.
 
 Weekly windows (`sevenDay` and per-model `scoped` entries — never `fiveHour`) additively carry pace fields once the week is ~a day old: `expectedPct` (where usage would sit if spread evenly across the week) and `aheadOfPace` (`true` when meaningfully above that — the same signal the human views show as an `(ahead)`/`(ahead of pace)` marker). `projectedExhaustionAt`/`willLastToReset` extrapolate the current rate into an ETA to 100% and a yes/no "will it last to the reset"; they stay `--json`-only since a linear projection is too rough to present as fact in the UI.
 
-`ccswap auto --json` emits an event *stream* instead — one JSON object per line (`{"schemaVersion":1,"event":"switch","ts":…, …}` with kinds like `poll`, `switch`, `no-switch`, `account-quarantined`, `all-exhausted`, `error`). The contract is additive: new kinds and fields may appear, so scripts should ignore unknown ones.
+A per-model `scoped` window carries `probeAfter` (ISO-8601) when a setup-token's Fable probe (`usage.fableProbe`) found it used up: the row is kept as read, and Fable is not asked again before that time.
+
+`ccswap auto --json` emits an event *stream* instead — one JSON object per line (`{"schemaVersion":1,"event":"switch","ts":…, …}` with kinds like `poll`, `switch`, `no-switch`, `account-quarantined`, `all-exhausted`, `error`). The contract is additive: new kinds and fields may appear, so scripts should ignore unknown ones. With `autoswitch.antigravity` on, Antigravity events share the stream and carry `"provider": "agy"`; Claude events have no `provider` field.
+
+File-only quota consumers can read [`<backup>/codex/usage-N.json`](codex.md#usage-snapshots-on-disk), a separate, sanitized snapshot with its own `schemaVersion: 1`. It records last-good measurements and safe failure metadata without credentials. This does not change Codex command `--json` payloads or their in-memory cache behavior.
+
+## Usage on every provider
+
+`list --json` gives each provider section (`claude`, `codex`, `agy`, merged or alone with `--provider`) a `schemaVersion` of `1`, and every account row the same usage fields as the Claude rows above: `usageStatus`, `usage`, and, as they apply, `usageFetchedAt`/`usageAgeSeconds`, `lastGoodUsage`/`lastGoodFetchedAt`/`lastGoodAgeSeconds` and `usageError`. The trust rule is the same too: `usage` is set only while the measurement is recent enough to act on, and older readings move to `lastGoodUsage`.
+
+- **Codex** windows are `fiveHour` and `weekly`, plus `credits`, `creditAllowance` and `resetCredits` when the account has them. `list` never fetches or touches credentials for Codex: it reads the snapshots that `ccswap codex usage`, `ccswap codex auto` and the dashboard save after each fetch. With none of those running, Codex rows go to `lastGoodUsage` and then `unavailable`. `usageError` carries only the error class (e.g. `CodexUsageError`). API-key logins read `api_key`.
+- **Antigravity** reports every quota bucket under `usage.scoped`, each with `name`, `pct`, `resetsAt` and `window` (`5h` or `weekly`). Weekly buckets carry the pace fields; 5h buckets don't. `list` refreshes Antigravity usage at most once a minute. The older `error` field stays on its rows. The `usage` object changed shape: it used to be the internal form (`resets_at`, `bucket_id`, `group`), and `ccswap agy usage --json` still prints that form.
+
+## Windows on every row
+
+Every account row, on every provider, also carries `windows`: one uniform list of its quota windows, built from the same measurement as `usage` (or, when `usage` is absent, from `lastGoodUsage`). `windowsSource` says which: `"usage"`, `"lastGood"`, or `null` with `windows: []` when there is no reading.
+
+```json
+{"id": "5h", "label": "5h", "pct": 19.0, "resetsAt": "2026-11-18T12:00:00Z",
+ "durationS": 18000, "scope": null}
+```
+
+- `scope` is `null` (account-wide), `{"model": "Fable"}` (Claude per-model weekly) or `{"group": "...", "bucket": "..."}` (an Antigravity bucket). `pct` can be `null`.
+- Ids: `5h`, `7d` (Claude), `weekly` (Codex), `model:<name>`, and `<group>/<bucketId>/5h` or `<group>/<bucketId>/weekly` for Antigravity (groups can share a bucket).
+- Weekly windows add the pace fields (`expectedPct`, `aheadOfPace`, ...) when computable; `countdown`/`clock` follow `resetsAt`.
+- `spend`, `credits` and `creditAllowance` have no fixed period and stay only in `usage`.
+
+## The `providers[]` section
+
+The merged `ccswap list --json` adds `providers`, one entry per provider in display order, next to the unchanged `claude`/`codex`/`agy` sections:
+
+```json
+{"id": "claude", "label": "Claude Code", "schemaVersion": 1,
+ "capabilities": {"switch": true, "strategies": ["best", "next-available", "consume-first"],
+   "disable": true, "autoSwitch": true, "restartAfterSwitch": false, "sessionMode": true},
+ "activeAccountNumber": 1, "accounts": [], "error": null}
+```
+
+`accounts` holds the same rows as that provider's section. **Per-provider errors:** if one provider fails, its top-level key is `null` and its `providers[]` entry has `accounts: []`, `activeAccountNumber: null` and `error` set to the message; the others still list, and the command exits 1 so a script that checks the exit code still sees the failure. If every provider fails, stdout is the error envelope instead, as before. `--provider X --json` is unchanged: the bare section, with no `providers` key.
 
 ## Codex session fields
 

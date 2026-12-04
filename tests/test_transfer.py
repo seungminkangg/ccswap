@@ -12,12 +12,12 @@ from unittest.mock import patch
 
 import pytest
 
-from claude_swap.exceptions import TransferError
-from claude_swap.models import Platform
-from claude_swap.oauth import credential_fingerprint
-from claude_swap.switcher import ClaudeAccountSwitcher
-from claude_swap.transfer import export_accounts, import_accounts
-from claude_swap.usage_store import FetchRecord
+from ccswap.exceptions import TransferError
+from ccswap.models import Platform
+from ccswap.oauth import credential_fingerprint
+from ccswap.switcher import ClaudeAccountSwitcher
+from ccswap.transfer import export_accounts, import_accounts
+from ccswap.usage_store import FetchRecord
 
 
 # ---------------------------------------------------------------------------
@@ -188,6 +188,22 @@ class TestAliasTransfer:
                 seq = dst._get_sequence_data()
                 assert seq["accounts"]["1"]["alias"] == "dev"
                 assert "alias" not in seq["accounts"]["2"]
+
+    def test_standby_round_trips_and_survives_force_import(self, temp_home: Path):
+        src = _linux_switcher(temp_home)
+        _seed_account(src, 1, "alice@example.com")
+        _seed_account(src, 2, "bob@example.com")
+        src.set_account_standby("1", True)
+
+        out_file = temp_home / "backup.cswap"
+        export_accounts(src, str(out_file))
+        by_email = {a["email"]: a for a in json.loads(out_file.read_text())["accounts"]}
+        assert by_email["alice@example.com"]["standby"] is True
+        assert "standby" not in by_email["bob@example.com"]
+
+        # --force over the same slots rebuilds each record from the export.
+        import_accounts(src, str(out_file), force=True)
+        assert src.standby_accounts() == [("1", "alice@example.com")]
 
     def test_import_alias_collision_with_local_drops_and_warns(self, temp_home: Path):
         dst_home = temp_home.parent / "dst"
@@ -641,6 +657,28 @@ class TestValidation:
         with pytest.raises(TransferError, match="not found"):
             import_accounts(s, str(temp_home / "nope.cswap"))
 
+    def test_still_encrypted_file_rejected(self, temp_home: Path):
+        """`cswap export - | gpg -c > backup.gpg` is documented, so importing
+        the result without decrypting it first is the obvious slip. The
+        undecrypted bytes must surface as a TransferError carrying the decrypt
+        hint, not as a bare UnicodeDecodeError."""
+        s = _linux_switcher(temp_home)
+        blob = temp_home / "backup.cswap.gpg"
+        # Head of a real `gpg -c` payload: the OpenPGP packet tag plus the
+        # symmetric-key-encrypted session-key packet, invalid UTF-8 at byte 0.
+        blob.write_bytes(b"\x8c\x0d\x04\x09\x03\x02\xff\xd8\xab\x12\x00\xff\xfe")
+
+        with pytest.raises(TransferError, match="decrypt"):
+            import_accounts(s, str(blob))
+
+    def test_directory_source_rejected(self, temp_home: Path):
+        s = _linux_switcher(temp_home)
+        src = temp_home / "backups"
+        src.mkdir()
+
+        with pytest.raises(TransferError, match="not a directory"):
+            import_accounts(s, str(src))
+
 
 # ---------------------------------------------------------------------------
 # Stdin / stdout pipe support
@@ -689,6 +727,19 @@ class TestPipeMode:
 
         seq = s._get_sequence_data()
         assert seq["accounts"]["1"]["email"] == "alice@example.com"
+
+    def test_import_from_stdin_rejects_binary(self, temp_home: Path):
+        """`cat backup.gpg | cswap import -` is the pipe-mode form of the same
+        slip: a strict-UTF-8 stdin raises while reading, before any JSON is
+        parsed, so the guard has to sit on the read itself."""
+        s = _linux_switcher(temp_home)
+        stdin = io.TextIOWrapper(
+            io.BytesIO(b"\x8c\x0d\x04\x09\x03\x02\xff\xd8\xab\x12\x00\xff\xfe"),
+            encoding="utf-8",
+        )
+        with patch.object(sys, "stdin", stdin):
+            with pytest.raises(TransferError, match="decrypt"):
+                import_accounts(s, "-")
 
 
 # ---------------------------------------------------------------------------
@@ -1380,7 +1431,7 @@ class TestExportSkipsBrokenSlots:
         _seed_account(s, 2, "bob@example.com")
         self._break_credentials(s, 1, "alice@example.com")
 
-        from claude_swap.exceptions import CredentialReadError
+        from ccswap.exceptions import CredentialReadError
 
         with pytest.raises(CredentialReadError, match="no backup credentials"):
             export_accounts(
@@ -1395,7 +1446,7 @@ class TestExportSkipsBrokenSlots:
         _seed_account(s, 2, "bob@example.com")
         self._break_config(s, 1, "alice@example.com")
 
-        from claude_swap.exceptions import ConfigError
+        from ccswap.exceptions import ConfigError
 
         with pytest.raises(ConfigError, match="no backup config"):
             export_accounts(
@@ -1474,7 +1525,7 @@ class TestImportSessionInvalidation:
     def test_force_overwrite_invalidates_session_credentials(
         self, temp_home: Path, capsys
     ):
-        from claude_swap.session import session_dir_for
+        from ccswap.session import session_dir_for
 
         s = _linux_switcher(temp_home)
         _seed_account(s, 1, "alice@example.com", "org-a")
@@ -1497,7 +1548,7 @@ class TestImportSessionInvalidation:
     ):
         import os as _os
 
-        from claude_swap.session import session_dir_for
+        from ccswap.session import session_dir_for
 
         s = _linux_switcher(temp_home)
         _seed_account(s, 1, "alice@example.com", "org-a")
@@ -1671,7 +1722,7 @@ class TestImportClearsDeadTokenQuarantine:
         a plain import then replaces a healthy slot's credential, which is the
         whole reason `--force` exists.
         """
-        from claude_swap import oauth
+        from ccswap import oauth
 
         s = _linux_switcher(temp_home)
         _seed_account(s, 2, "bob@example.com")
@@ -1755,7 +1806,7 @@ class TestImportClearsDeadTokenQuarantine:
         reads it as healthy and refuses to replace it — and `cswap import` is
         exactly what the "re-login needed" message tells the user to run.
         """
-        from claude_swap import oauth
+        from ccswap import oauth
 
         s = _linux_switcher(temp_home)
         _seed_account(s, 2, "bob@example.com")
@@ -1874,7 +1925,7 @@ class TestImportClearsDeadTokenQuarantine:
         keeps its own credential copy until restarted via `cswap run`."""
         import os as _os
 
-        from claude_swap.session import session_dir_for
+        from ccswap.session import session_dir_for
 
         s = _linux_switcher(temp_home)
         _seed_account(s, 2, "bob@example.com")
@@ -2065,7 +2116,7 @@ def _usage_row(email: str, org_uuid: str = "", pct: float = 42.0, age_s: float =
     slot number."""
     import time
 
-    from claude_swap.json_output import account_row
+    from ccswap.json_output import account_row
 
     return account_row(
         9, email, "", org_uuid, False,
@@ -2083,7 +2134,7 @@ def _usage_document(*rows: dict) -> str:
 
 class TestImportUsage:
     def _import(self, switcher, home: Path, document: str, hold_s: float | None = None):
-        from claude_swap.transfer import import_usage
+        from ccswap.transfer import import_usage
 
         path = home / "usage.json"
         path.write_text(document, encoding="utf-8")
@@ -2122,13 +2173,26 @@ class TestImportUsage:
         entries = s._usage_store.entries({"2": ("bob@example.com", "")})
         assert entries["2"].last_good["five_hour"]["pct"] == 42.0
         assert "Done: 1 adopted" in capsys.readouterr().err
+    def test_a_window_without_a_figure_is_adopted(self, temp_home: Path, capsys):
+        # ``list --json`` prints ``"pct": null`` for a window reported without a
+        # utilization figure; the document must still import, the window kept.
+        s = _linux_switcher(temp_home)
+        _seed_account(s, 2, "bob@example.com")
+        self._import(
+            s, temp_home, _usage_document(_usage_row("bob@example.com", pct=None)),
+        )
+
+        entry = s._usage_store.entries({"2": ("bob@example.com", "")})["2"]
+        assert entry.last_good["five_hour"]["pct"] is None
+        assert entry.last_good["five_hour"]["resets_at"] == "2099-01-01T00:00:00+00:00"
+        assert "Adopted usage for bob@example.com → slot 2" in capsys.readouterr().err
 
     def test_a_held_account_is_not_fetched(self, temp_home: Path):
         """Through the real collector: after a hand-over with a hold,
         ``list --json`` serves the adopted reading and sends no request for
         that account, while an account nobody handed over is fetched as
         usual."""
-        from claude_swap import oauth
+        from ccswap import oauth
 
         s = _linux_switcher(temp_home)
         _seed_account(s, 1, "alice@example.com", creds=_live_creds("alice"))
@@ -2145,7 +2209,7 @@ class TestImportUsage:
             fetched.append(email)
             return oauth.UsageOutcome({"five_hour": {"pct": 1.0}})
 
-        with patch("claude_swap.oauth.try_fetch_usage_for_account", side_effect=fake_fetch):
+        with patch("ccswap.oauth.try_fetch_usage_for_account", side_effect=fake_fetch):
             payload = s.list_accounts(json_output=True)
 
         assert fetched == ["alice@example.com"], payload
@@ -2157,7 +2221,7 @@ class TestImportUsage:
     def test_a_zero_hold_hands_the_account_back(self, temp_home: Path, capsys):
         """``--hold 0`` lifts the hold an earlier hand-over set, so the next
         collector fetches the account itself instead of waiting it out."""
-        from claude_swap import oauth
+        from ccswap import oauth
 
         s = _linux_switcher(temp_home)
         _seed_account(s, 1, "alice@example.com", creds=_live_creds("alice"))
@@ -2167,7 +2231,7 @@ class TestImportUsage:
         assert "holds lifted" in capsys.readouterr().err
 
         with patch(
-            "claude_swap.oauth.try_fetch_usage_for_account",
+            "ccswap.oauth.try_fetch_usage_for_account",
             return_value=oauth.UsageOutcome({"five_hour": {"pct": 1.0}}),
         ) as fetch:
             s.list_accounts(json_output=True)
@@ -2192,7 +2256,7 @@ class TestImportUsage:
             hold_s=600.0,
         )
 
-        with patch("claude_swap.oauth.try_fetch_usage_for_account") as fetch:
+        with patch("ccswap.oauth.try_fetch_usage_for_account") as fetch:
             payload = s.list_accounts(json_output=True)
 
         fetch.assert_not_called()
@@ -2202,7 +2266,7 @@ class TestImportUsage:
         assert row["usage"]["fiveHour"]["pct"] == 42.0
 
     def test_reads_stdin(self, temp_home: Path, monkeypatch):
-        from claude_swap.transfer import import_usage
+        from ccswap.transfer import import_usage
 
         s = _linux_switcher(temp_home)
         _seed_account(s, 1, "alice@example.com")

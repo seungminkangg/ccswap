@@ -1,0 +1,519 @@
+"""Quota-based switching for file-backed Codex accounts.
+
+Codex has a separate credential store and does not share Claude Code's
+credential-lock/token-refresh protocol, so it deliberately uses a compact
+engine rather than ``AutoSwitchEngine``. It changes ``$CODEX_HOME/auth.json``
+for the *next* Codex launch; an already running Codex session must be restarted
+to pick up the selected account.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+
+from ccswap import oauth
+from ccswap.autoswitch import (
+    AllExhaustedEvent,
+    AutoSwitchEvent,
+    ErrorEvent,
+    NoSwitchEvent,
+    PollEvent,
+    SwitchEvent,
+    TickOutcome,
+    WarmupEvent,
+    binding_pct,
+    acquire_live_lock,
+    live_elsewhere_message,
+)
+from ccswap.codex import CodexAccountSwitcher, _codex_restart_hint
+from ccswap.locking import FileLock
+from ccswap.notify import EventNotifier
+from ccswap.poll_policy import parse_reset_ts
+from ccswap.settings import AutoSwitchSettings, atomic_write_json, gate_thresholds
+
+_logger = logging.getLogger("claude-swap")
+
+STATE_FILENAME = "codex_autoswitch_state.json"
+STATE_SCHEMA_VERSION = 1
+# After a failed desktop handoff, wait this long before quitting Codex again.
+DESKTOP_BACKOFF_S = 600.0
+
+
+def _ref(number: str, email: str) -> dict:
+    return {"number": int(number), "email": email}
+
+
+def _codex_gates(settings: AutoSwitchSettings) -> dict[str, float]:
+    if settings.codex_threshold is not None:
+        return {"5h": settings.codex_threshold, "weekly": settings.codex_threshold}
+    # Claude's 7d gate maps to Codex Weekly; model gates do not apply to Codex.
+    return {
+        ("weekly" if label == "7d" else label): pct
+        for label, pct in gate_thresholds(settings).overrides.items()
+        if label in ("5h", "7d")
+    }
+
+
+def _weekly_reset(usage: dict | None, now: float) -> float | None:
+    for label, _, resets_at in oauth.relevant_windows(usage):
+        if label == "Weekly":
+            ts = parse_reset_ts(resets_at)
+            return ts if ts is not None and ts > now else None
+    return None
+
+
+class CodexAutoSwitchEngine:
+    """Switch saved Codex accounts once their binding quota reaches a limit.
+
+    The quota reading goes through ``_binding_pct``, ``_weekly_reset`` and
+    ``_gate_windows`` so another file-backed provider (Antigravity) can reuse
+    the same decision rules with its own windows.
+    """
+
+    STATE_FILENAME = STATE_FILENAME
+    PROVIDER = "codex"  # names the provider in notify.command's message
+    NO_ACCOUNT_DETAIL = "log in and run 'ccswap codex add' first"
+
+    def __init__(
+        self,
+        switcher: CodexAccountSwitcher,
+        settings: AutoSwitchSettings,
+        on_event: Callable[[AutoSwitchEvent], None],
+        *,
+        dry_run: bool = False,
+        state_path: Path | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.switcher = switcher
+        self.settings = settings
+        self.on_event = on_event
+        self.dry_run = dry_run
+        self._notifier = EventNotifier.for_engine(self._settings_root(), self.PROVIDER, dry_run)
+        self.state_path = state_path or (switcher.backup_dir / self.STATE_FILENAME)
+        self.clock = clock
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._warmup = None
+        self._last_hold = ""
+
+    @property
+    def _restart_desktop(self) -> bool:
+        return getattr(self.switcher, "restart_desktop", False)
+
+    def _settings_root(self) -> Path:
+        """The folder that holds settings.json."""
+        return self.switcher.backup_dir
+
+    def _state_lock(self) -> FileLock:
+        return FileLock(
+            self.state_path.parent / f".{Path(self.STATE_FILENAME).stem}.lock"
+        )
+
+    def _read_state(self) -> dict:
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            return {}
+        return raw if isinstance(raw, dict) else {}
+
+    def _in_cooldown(self, state: dict) -> bool:
+        last = state.get("lastSwitchAt")
+        return isinstance(last, (int, float)) and (
+            self.clock() - last < self.settings.cooldown_seconds
+        )
+
+    def _emit(self, event: AutoSwitchEvent) -> None:
+        self.on_event(event)
+        if self._notifier is not None:
+            self._notifier.handle(event)
+
+    def _decision_usage(self, account) -> dict | None:
+        return account.usage.last_good if account.usage.sentinel is None else None
+
+    def _binding_pct(
+        self, usage: dict | None, now: float, gates: dict[str, float] | None = None
+    ) -> float | None:
+        del now
+        if gates is None:
+            return binding_pct(usage)
+        return binding_pct(
+            usage, gate_thresholds=gates, default_threshold=self.settings.threshold
+        )
+
+    def _weekly_reset(self, usage: dict | None, now: float) -> float | None:
+        return _weekly_reset(usage, now)
+
+    def _gate_windows(
+        self, usage: dict | None, now: float
+    ) -> list[tuple[str, float, str | None]]:
+        del now
+        return oauth.relevant_windows(usage)
+
+    def _restart_hint(self) -> str:
+        return _codex_restart_hint()
+
+    def _poll_windows(self, usage: dict | None, now: float) -> dict[str, float]:
+        del usage, now
+        return {}
+
+    def tick(self) -> TickOutcome:
+        """Fetch usage, choose the best eligible account, and switch if needed."""
+        try:
+            outcome = self._tick()
+            self._warm()
+            return outcome
+        except Exception as exc:
+            self._emit(ErrorEvent(message=f"{type(exc).__name__}: {exc}"))
+            return TickOutcome.ERROR
+
+    def _warm(self) -> None:
+        # Codex only: subclasses such as Antigravity read other credentials.
+        if (self.PROVIDER != "codex" or not self.settings.codex_warmup
+                or self._stop.is_set()):
+            return
+        from ccswap.codex_warmup import CodexWarmupEngine
+
+        if self._warmup is None:
+            self._warmup = CodexWarmupEngine(
+                self.switcher, self.clock,
+                lambda message: self._emit(WarmupEvent(message=message)),
+                lambda: self.settings.codex_warmup and not self._stop.is_set(),
+            )
+        try:
+            self._warmup.tick(dry_run=self.dry_run)
+        except Exception:
+            self._emit(WarmupEvent(message="Warmup unavailable; switching continues"))
+
+    def _tick(self) -> TickOutcome:
+        if self._restart_desktop and not self.dry_run:
+            from ccswap.codex_desktop import recover_pending
+
+            if recovered := recover_pending(self.switcher):
+                self._emit(NoSwitchEvent(reason="desktop-recovered", detail=recovered))
+        snapshot = self.switcher.accounts_snapshot(fetch=None)
+        accounts = {account.number: account for account in snapshot.accounts}
+        current = snapshot.active_number
+        now = self.clock()
+        if current is None or current not in accounts:
+            self._emit(PollEvent(active=None, headroom={}, threshold=self.settings.threshold))
+            self._emit(
+                NoSwitchEvent(
+                    reason="no-active-account",
+                    detail=self.NO_ACCOUNT_DETAIL,
+                )
+            )
+            return TickOutcome.NO_ACTION
+
+        usage = {
+            number: self._decision_usage(account)
+            for number, account in accounts.items()
+        }
+        headroom = {
+            number: (100.0 - pct)
+            if (pct := self._binding_pct(value, now)) is not None
+            else None
+            for number, value in usage.items()
+        }
+        active = accounts[current]
+        self._emit(
+            PollEvent(
+                active=_ref(current, active.email),
+                headroom=headroom,
+                threshold=self.settings.threshold,
+                fetch_errors={
+                    number: account.usage.last_error
+                    for number, account in accounts.items()
+                    if usage[number] is None and account.usage.last_error
+                },
+                windows={
+                    number: windows
+                    for number, value in usage.items()
+                    if (windows := self._poll_windows(value, now))
+                },
+            )
+        )
+
+        if active.kind == "api_key":
+            self._emit(
+                NoSwitchEvent(
+                    reason="active-api-key",
+                    detail="API-key accounts have no subscription quota to watch",
+                )
+            )
+            return TickOutcome.NO_ACTION
+
+        active_headroom = headroom[current]
+        if active_headroom is None:
+            self._emit(
+                NoSwitchEvent(
+                    reason="active-usage-unknown",
+                    detail="will not switch without a reliable active quota reading",
+                )
+            )
+            return TickOutcome.NO_ACTION
+        overrides = _codex_gates(self.settings)
+        policy = {
+            number: self._binding_pct(value, now, overrides)
+            for number, value in usage.items()
+        }
+        active_pct = policy[current]
+        below_threshold = active_pct < self.settings.threshold
+        resets = {
+            number: self._weekly_reset(value, now) for number, value in usage.items()
+        }
+        active_reset = resets[current]
+
+        # The active account differs from where the engine last landed: the user
+        # switched by hand. Keep that choice while the account is spent; adopt it
+        # as the engine's own once it is usable so a later limit still moves on.
+        landed_on = self._read_state().get("lastSwitchTo")
+        if landed_on is not None and str(landed_on) != str(current):
+            if not below_threshold:
+                self._emit(NoSwitchEvent(
+                    reason="manual-switch",
+                    detail=f"keeping account {current}, chosen by hand",
+                ))
+                return TickOutcome.NO_ACTION
+            if not self.dry_run:
+                with self._state_lock():
+                    state = self._read_state()
+                    state["lastSwitchTo"] = current
+                    atomic_write_json(self.state_path, state)
+
+        if below_threshold:
+            if self.settings.strategy != "consume-first" or active_reset is None:
+                return self._below_threshold(usage[current], active_headroom, overrides, now)
+            # Burn the soonest-expiring weekly quota first. Only a strictly sooner
+            # reset moves, so consume-first cannot ping-pong between accounts.
+            trigger = "consume-first"
+        else:
+            trigger = "at-limit" if active_headroom <= 0 else "proactive"
+
+        state = self._read_state()
+        if trigger in ("proactive", "consume-first") and self._in_cooldown(state):
+            self._emit(NoSwitchEvent(reason="cooldown"))
+            return TickOutcome.NO_ACTION
+
+        candidates = [
+            account
+            for number, account in accounts.items()
+            if number != current
+            and account.switchable
+            and account.kind == "oauth"
+            and not account.disabled
+        ]
+        if not candidates:
+            if below_threshold:
+                return self._below_threshold(usage[current], active_headroom, overrides, now)
+            self._emit(NoSwitchEvent(reason="no-candidates"))
+            return TickOutcome.BLOCKED
+
+        qualifying: list[tuple[float, str]] = []
+        hysteresis_bar = self.settings.threshold - self.settings.hysteresis_pct
+        for account in candidates:
+            candidate_headroom = headroom[account.number]
+            if candidate_headroom is None or candidate_headroom <= 0:
+                continue
+            candidate_pct = policy[account.number]
+            # With the desktop handoff on, a restart onto an account that is
+            # itself past the gate buys almost nothing and costs the desktop
+            # its running turns.
+            if (trigger == "at-limit" and self._restart_desktop
+                    and candidate_pct >= self.settings.threshold):
+                continue
+            if trigger == "proactive" and (
+                candidate_pct > hysteresis_bar
+                or candidate_pct >= active_pct
+            ):
+                continue
+            if trigger == "consume-first":
+                if account.standby:
+                    continue  # a reserve is never a below-the-line nudge target
+                reset = resets[account.number]
+                if (
+                    candidate_pct >= self.settings.threshold
+                    or reset is None
+                    or reset >= active_reset
+                ):
+                    continue
+            qualifying.append((100.0 - candidate_pct, account.number))
+        qualifying.sort(reverse=True)
+        if self.settings.strategy == "consume-first":
+            qualifying.sort(
+                key=lambda item: resets[item[1]] or float("inf")
+            )
+
+        # Any regular account with room outranks every standby one; stable, so
+        # without standby accounts the order above is untouched.
+        qualifying.sort(key=lambda item: accounts[item[1]].standby)
+
+        if not qualifying:
+            if below_threshold:
+                return self._below_threshold(usage[current], active_headroom, overrides, now)
+            if all(
+                candidate_headroom is not None and candidate_headroom <= 0
+                for candidate_headroom in (headroom[account.number] for account in candidates)
+            ):
+                known = [ts for ts in resets.values() if ts is not None]
+                self._emit(AllExhaustedEvent(earliest_reset_at=(
+                    datetime.fromtimestamp(min(known), timezone.utc)
+                    .isoformat().replace("+00:00", "Z") if known else None
+                )))
+            else:
+                self._emit(NoSwitchEvent(reason="no-qualifying-candidate"))
+            return TickOutcome.BLOCKED
+
+        target = accounts[qualifying[0][1]]
+        return self._perform(current, active.email, target.number, target.email, trigger)
+
+    def _below_threshold(
+        self,
+        usage: dict,
+        active_headroom: float,
+        overrides: dict[str, float],
+        now: float,
+    ) -> TickOutcome:
+        detail = f"{100.0 - active_headroom:.0f}% < {self.settings.threshold:.0f}%"
+        if overrides:
+            label, pct, _ = min(
+                self._gate_windows(usage, now),
+                key=lambda w: (
+                    overrides.get(w[0].lower(), self.settings.threshold) - w[1], -w[1]
+                ),
+            )
+            threshold = overrides.get(label.lower(), self.settings.threshold)
+            detail = f"{label} {pct:.0f}% < {threshold:.0f}%"
+        self._emit(NoSwitchEvent(reason="below-threshold", detail=detail))
+        return TickOutcome.NO_ACTION
+
+    def _perform(
+        self,
+        current: str,
+        current_email: str,
+        target: str,
+        target_email: str,
+        trigger: str,
+    ) -> TickOutcome:
+        if self.dry_run:
+            if self._restart_desktop:
+                from ccswap.codex_desktop import plan
+
+                warning = plan(self.switcher)
+            else:
+                warning = self._restart_hint()
+            self._emit(
+                SwitchEvent(
+                    trigger=trigger,
+                    from_ref=_ref(current, current_email),
+                    to_ref=_ref(target, target_email),
+                    warnings=[warning],
+                    dry_run=True,
+                )
+            )
+            return TickOutcome.SWITCHED
+
+        with self._state_lock():
+            state = self._read_state()
+            if trigger in ("proactive", "consume-first") and self._in_cooldown(state):
+                self._emit(NoSwitchEvent(reason="cooldown"))
+                return TickOutcome.NO_ACTION
+            failed_at = state.get("lastDesktopFailureAt")
+            if (self._restart_desktop and isinstance(failed_at, (int, float))
+                    and self.clock() - failed_at < DESKTOP_BACKOFF_S):
+                self._emit(NoSwitchEvent(
+                    reason="desktop-backoff",
+                    detail="the last Codex desktop handoff failed; retrying later",
+                ))
+                return TickOutcome.NO_ACTION
+            try:
+                # Only the Codex desktop handoff takes `urgent`; other providers
+                # (Antigravity shares this engine) have no desktop to wait for.
+                extra = {"urgent": True} if self._restart_desktop and trigger == "at-limit" else {}
+                result = self.switcher.switch_to(target, json_output=True, **extra)
+            except Exception:
+                if self._restart_desktop:
+                    state["schemaVersion"] = STATE_SCHEMA_VERSION
+                    state["lastDesktopFailureAt"] = self.clock()
+                    atomic_write_json(self.state_path, state)
+                raise
+            if not result.get("switched"):
+                hold = f"{result.get('reason', 'already-active')}: {result.get('message', '')}"
+                if hold != self._last_hold:  # once per waiting stretch
+                    self._last_hold = hold
+                    _logger.info("Codex switch to %s held (%s)", target, hold)
+                # desktop-busy waits without starting the cooldown.
+                self._emit(NoSwitchEvent(
+                    reason=result.get("reason", "already-active"),
+                    detail=result.get("message", ""),
+                ))
+                return TickOutcome.NO_ACTION
+            state["schemaVersion"] = STATE_SCHEMA_VERSION
+            state["lastSwitchAt"] = self.clock()
+            state["lastSwitchTo"] = target
+            atomic_write_json(self.state_path, state)
+
+        desktop = result.get("desktop")
+        self._last_hold = ""
+        _logger.info(
+            "Codex auto-switched %s -> %s (%s): %s", current, target, trigger,
+            desktop["message"] if desktop else "no desktop handoff",
+        )
+        self._emit(
+            SwitchEvent(
+                trigger=trigger,
+                from_ref=result.get("from"),
+                to_ref=result.get("to"),
+                warnings=[desktop["message"] if desktop else self._restart_hint()],
+            )
+        )
+        return TickOutcome.SWITCHED
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._wake.set()
+
+    def wake(self) -> None:
+        """Cut the inter-tick sleep short and tick now."""
+        self._wake.set()
+
+    # Each tick reads ``self.settings`` live, so a swap takes effect on the
+    # next tick (strategy included) with no restart.
+    def apply_threshold(self, threshold: float) -> None:
+        """Session override from the TUI."""
+        self.settings = replace(self.settings, threshold=threshold)
+
+    def apply_gates(self, settings: AutoSwitchSettings) -> None:
+        """TUI gate or strategy edit."""
+        self.settings = settings
+
+    def run_loop(self) -> int:
+        lock = None
+        if not self.dry_run:
+            lock = acquire_live_lock(self.switcher.backup_dir, "codex", self._stop)
+            if lock is None:
+                if self._stop.is_set():
+                    return 0
+                self._emit(ErrorEvent(message=live_elsewhere_message("codex"),
+                                      transient=False))
+                return 1
+        try:
+            # Never clear _stop: a stop() before the thread gets here must stick
+            # (engines are single-use, as in AutoSwitchEngine).
+            while True:
+                # Clear before the tick, not after the wait, as AutoSwitchEngine
+                # does: a wake() racing the wait's timeout is never lost.
+                self._wake.clear()
+                if self._stop.is_set():
+                    return 0
+                self.tick()
+                self._wake.wait(self.settings.interval_seconds)
+        finally:
+            if lock is not None:
+                lock.release()

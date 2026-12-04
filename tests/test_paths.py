@@ -1,4 +1,4 @@
-"""Tests for claude_swap.paths resolver helpers.
+"""Tests for ccswap.paths resolver helpers.
 
 These tests verify that cswap resolves Claude Code config/credential paths the
 same way claude-code itself does. If these drift from claude-code's behavior,
@@ -13,9 +13,9 @@ from unittest.mock import patch
 
 import pytest
 
-from claude_swap.exceptions import MigrationError
-from claude_swap.models import Platform
-from claude_swap.paths import (
+from ccswap.exceptions import MigrationError
+from ccswap.models import Platform
+from ccswap.paths import (
     LEGACY_BACKUP_DIRNAME,
     get_backup_root,
     get_claude_config_home,
@@ -123,6 +123,23 @@ class TestGetCredentialsPath:
         custom = tmp_path / "ccd"
         monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom))
         assert get_credentials_path() == custom / ".credentials.json"
+
+    def test_follows_a_defined_secure_storage_override(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Claude Code 2.1.322 reads the file from the secure-storage directory,
+        which the override names ahead of ``CLAUDE_CONFIG_DIR``."""
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "ccd"))
+        secure = tmp_path / "secure"
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", str(secure))
+        assert get_credentials_path() == secure / ".credentials.json"
+
+    def test_an_empty_secure_storage_override_selects_the_default_home(
+        self, isolated_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "ccd"))
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "")
+        assert get_credentials_path() == isolated_home / ".claude" / ".credentials.json"
 
 
 class TestGetBackupRoot:
@@ -325,7 +342,7 @@ class TestMigrateLegacyBackupDir:
         def exploding_move(*args, **kwargs):
             raise PermissionError("simulated EACCES")
 
-        monkeypatch.setattr("claude_swap.paths.shutil.move", exploding_move)
+        monkeypatch.setattr("ccswap.paths.shutil.move", exploding_move)
 
         with pytest.raises(MigrationError, match="failed"):
             migrate_legacy_backup_dir(target)

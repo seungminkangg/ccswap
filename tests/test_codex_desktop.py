@@ -16,12 +16,12 @@ import time
 
 import pytest
 
-from claude_swap import codex, codex_desktop
-from claude_swap.autoswitch import TickOutcome
-from claude_swap.codex_autoswitch import STATE_FILENAME, CodexAutoSwitchEngine
-from claude_swap.codex_desktop import Proc
-from claude_swap.exceptions import SwitchError
-from claude_swap.settings import AutoSwitchSettings, set_setting
+from ccswap import codex, codex_desktop
+from ccswap.autoswitch import TickOutcome
+from ccswap.codex_autoswitch import STATE_FILENAME, CodexAutoSwitchEngine
+from ccswap.codex_desktop import Proc
+from ccswap.exceptions import SwitchError
+from ccswap.settings import AutoSwitchSettings, set_setting
 from tests.test_codex import _auth
 
 BUNDLE = "/Applications/ChatGPT.app"
@@ -446,8 +446,8 @@ def _engine(switcher, events, **kw):
 
 
 def _over_limit(monkeypatch, switcher, active_pct=95):
-    from claude_swap.models import AccountSnapshot, AccountsSnapshot
-    from claude_swap.usage_store import UsageEntry
+    from ccswap.models import AccountSnapshot, AccountsSnapshot
+    from ccswap.usage_store import UsageEntry
 
     def snap(fetch=None):
         rows = tuple(
@@ -530,7 +530,7 @@ def test_desktop_bundle_matches_only_the_main_binary(monkeypatch):
 
 
 def test_preflight_refusal_never_quits_the_app(accounts, mac, monkeypatch):
-    from claude_swap import codex_session
+    from ccswap import codex_session
 
     switcher, home = accounts
     mac.start_app()
@@ -599,7 +599,7 @@ def test_old_instance_reopened_mid_switch_is_not_reported_as_restarted(
 
 
 def test_rotation_skips_conflicting_candidates_without_restarts(accounts, mac, monkeypatch):
-    from claude_swap import codex_session
+    from ccswap import codex_session
 
     switcher, home = accounts
     (home / "auth.json").write_text(json.dumps(_auth("three@example.com", "acct-3")))
@@ -797,7 +797,7 @@ def test_no_resume_without_a_confirmed_restart(accounts, mac, sent):
 
 
 def test_only_one_live_codex_engine_runs(accounts, monkeypatch):
-    from claude_swap import autoswitch
+    from ccswap import autoswitch
 
     switcher, _home = accounts
     holder = autoswitch.live_engine_lock(switcher.backup_dir, "codex")
@@ -808,7 +808,7 @@ def test_only_one_live_codex_engine_runs(accounts, monkeypatch):
         monkeypatch.setattr(live, "tick", lambda: pytest.fail("must not tick"))
         monkeypatch.setattr(autoswitch.time, "sleep", lambda _s: None)
         real = autoswitch.acquire_live_lock
-        monkeypatch.setattr("claude_swap.codex_autoswitch.acquire_live_lock",
+        monkeypatch.setattr("ccswap.codex_autoswitch.acquire_live_lock",
                             lambda *a, **kw: real(*a, **{**kw, "wait": 0}))
         assert live.run_loop() == 1
         assert events[-1].kind == "error" and "already running" in events[-1].message
@@ -829,7 +829,7 @@ def test_only_one_live_codex_engine_runs(accounts, monkeypatch):
 def test_polled_process_scan_takes_the_no_fork_spawn_path(monkeypatch):
     # The menu bar scans every refresh; a forked ps re-arms libmalloc's
     # MallocStackLogging hook and spams its stderr log (claude-swap #517).
-    from claude_swap import spawn
+    from ccswap import spawn
 
     calls = []
     monkeypatch.setattr(spawn.sys, "platform", "darwin")

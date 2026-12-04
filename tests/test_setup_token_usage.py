@@ -1,5 +1,5 @@
-from claude_swap.session import AUTH_OVERRIDE_ENV_VARS
-from claude_swap.setup_token_usage import parse_usage_output
+from ccswap.session import AUTH_OVERRIDE_ENV_VARS
+from ccswap.setup_token_usage import parse_usage_output
 
 
 def test_parse_screen_reader_usage_output():

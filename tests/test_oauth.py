@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
+import os
+import ssl
 import urllib.error
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from claude_swap import oauth
+from ccswap import __version__, oauth
 
 
 class TestExtractAccessToken:
@@ -192,7 +196,7 @@ class TestFormatReset:
         from datetime import timedelta
         fixed_now = datetime(2026, 3, 23, 12, 0, 0, tzinfo=timezone.utc)
         future = fixed_now + timedelta(hours=2, minutes=15)
-        with patch("claude_swap.oauth.datetime") as mock_dt:
+        with patch("ccswap.oauth.datetime") as mock_dt:
             mock_dt.fromisoformat = datetime.fromisoformat
             mock_dt.now.return_value = fixed_now
             countdown, clock = oauth.format_reset(future.isoformat())
@@ -203,7 +207,7 @@ class TestFormatReset:
         from datetime import timedelta
         fixed_now = datetime(2026, 3, 23, 12, 0, 0, tzinfo=timezone.utc)
         future = fixed_now + timedelta(days=2)
-        with patch("claude_swap.oauth.datetime") as mock_dt:
+        with patch("ccswap.oauth.datetime") as mock_dt:
             mock_dt.fromisoformat = datetime.fromisoformat
             mock_dt.now.return_value = fixed_now
             countdown, clock = oauth.format_reset(future.isoformat())
@@ -215,12 +219,52 @@ class TestFormatReset:
         from datetime import timedelta
         fixed_now = datetime(2026, 3, 23, 12, 0, 0, tzinfo=timezone.utc)
         future = fixed_now + timedelta(minutes=45)
-        with patch("claude_swap.oauth.datetime") as mock_dt:
+        with patch("ccswap.oauth.datetime") as mock_dt:
             mock_dt.fromisoformat = datetime.fromisoformat
             mock_dt.now.return_value = fixed_now
             countdown, clock = oauth.format_reset(future.isoformat())
         assert countdown == "45m"
         assert "h" not in countdown
+
+
+class TestWindowResetPassed:
+    """Test window_reset_passed."""
+
+    NOW = datetime(2026, 3, 23, 12, 0, 0, tzinfo=timezone.utc)
+
+    def _passed(self, seconds: float) -> bool:
+        from datetime import timedelta
+        resets_at = (self.NOW + timedelta(seconds=seconds)).isoformat()
+        return oauth.window_reset_passed({"resets_at": resets_at}, self.NOW.timestamp())
+
+    def test_passed_from_the_reset_instant_on(self):
+        # A window is current only while its reset lies ahead.
+        assert self._passed(-43 * 3600)
+        assert self._passed(0)
+        assert not self._passed(1)
+        assert not self._passed(3 * 86400)
+
+    def test_reads_the_api_spelling_and_the_clock_by_default(self):
+        assert oauth.window_reset_passed({"resets_at": "2020-01-01T00:00:00Z"})
+        assert not oauth.window_reset_passed({"resets_at": "2999-01-01T00:00:00Z"})
+
+    @pytest.mark.parametrize(
+        "window",
+        [
+            None,
+            {},
+            {"pct": 5.0},
+            {"resets_at": None},
+            {"resets_at": "not-a-date"},
+            {"resets_at": 1774267200},
+            # No UTC offset: ``format_reset`` cannot place it either.
+            {"resets_at": "2020-01-01T00:00:00"},
+            # The fetch-time strings alone say nothing about now.
+            {"pct": 5.0, "clock": "15:59", "countdown": "0m"},
+        ],
+    )
+    def test_no_readable_reset_has_not_passed(self, window):
+        assert not oauth.window_reset_passed(window)
 
 
 class TestFetchUsage:
@@ -239,8 +283,8 @@ class TestFetchUsage:
         mock_response.__enter__ = lambda s: s
         mock_response.__exit__ = MagicMock(return_value=False)
 
-        with patch("claude_swap.oauth.urllib.request.urlopen", return_value=mock_response), \
-             patch("claude_swap.oauth.datetime") as mock_dt:
+        with patch("ccswap.oauth.urllib.request.urlopen", return_value=mock_response), \
+             patch("ccswap.oauth.datetime") as mock_dt:
             mock_dt.fromisoformat = datetime.fromisoformat
             mock_dt.now.return_value = fixed_now
             result = oauth.fetch_usage("sk-test-token")
@@ -250,13 +294,13 @@ class TestFetchUsage:
         assert result["five_hour"]["countdown"] == "1h 0m"
 
     def test_network_error(self):
-        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=Exception("timeout")):
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=Exception("timeout")):
             result = oauth.fetch_usage("sk-test-token")
         assert result is None
 
     def test_http_error_logs_in_debug_mode(self, capsys):
         import logging
-        logger = logging.getLogger("claude-swap")
+        logger = logging.getLogger("ccswap")
         logger.setLevel(logging.DEBUG)
         handler = logging.StreamHandler()
         logger.addHandler(handler)
@@ -269,7 +313,7 @@ class TestFetchUsage:
                 fp=None,
             )
 
-            with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=http_error):
+            with patch("ccswap.oauth.urllib.request.urlopen", side_effect=http_error):
                 result = oauth.fetch_usage("sk-test-token")
 
             assert result is None
@@ -286,7 +330,7 @@ class TestFetchUsage:
         mock_response.__enter__ = lambda s: s
         mock_response.__exit__ = MagicMock(return_value=False)
 
-        with patch("claude_swap.oauth.urllib.request.urlopen", return_value=mock_response):
+        with patch("ccswap.oauth.urllib.request.urlopen", return_value=mock_response):
             result = oauth.fetch_usage("sk-test-token")
         assert result is None
 
@@ -304,8 +348,8 @@ class TestFetchUsage:
         mock_response.__enter__ = lambda s: s
         mock_response.__exit__ = MagicMock(return_value=False)
 
-        with patch("claude_swap.oauth.urllib.request.urlopen", return_value=mock_response), \
-             patch("claude_swap.oauth.datetime") as mock_dt:
+        with patch("ccswap.oauth.urllib.request.urlopen", return_value=mock_response), \
+             patch("ccswap.oauth.datetime") as mock_dt:
             mock_dt.fromisoformat = datetime.fromisoformat
             mock_dt.now.return_value = fixed_now
             result = oauth.fetch_usage("sk-test-token")
@@ -324,7 +368,7 @@ class TestFetchUsage:
         mock_response.read.return_value = json.dumps(response_data).encode()
         mock_response.__enter__ = lambda s: s
         mock_response.__exit__ = MagicMock(return_value=False)
-        with patch("claude_swap.oauth.urllib.request.urlopen", return_value=mock_response):
+        with patch("ccswap.oauth.urllib.request.urlopen", return_value=mock_response):
             return oauth.fetch_usage("sk-test-token")
 
     def test_extra_usage_complete(self):
@@ -424,8 +468,8 @@ class TestFetchUsage:
         mock_response.read.return_value = json.dumps(response_data).encode()
         mock_response.__enter__ = lambda s: s
         mock_response.__exit__ = MagicMock(return_value=False)
-        with patch("claude_swap.oauth.urllib.request.urlopen", return_value=mock_response), \
-             patch("claude_swap.oauth.datetime") as mock_dt:
+        with patch("ccswap.oauth.urllib.request.urlopen", return_value=mock_response), \
+             patch("ccswap.oauth.datetime") as mock_dt:
             mock_dt.fromisoformat = datetime.fromisoformat
             mock_dt.now.return_value = fixed_now
             result = oauth.fetch_usage("sk-test-token")
@@ -481,7 +525,7 @@ class TestRefreshOAuthCredentials:
             seen_body.update(json.loads(req.data.decode()))
             return mock_response
 
-        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
             refreshed = oauth.refresh_oauth_credentials(self._make_credentials())
 
         assert refreshed is not None
@@ -515,7 +559,7 @@ class TestTryRefreshOAuthCredentials:
         mock_response.__exit__ = MagicMock(return_value=False)
 
         with patch(
-            "claude_swap.oauth.urllib.request.urlopen", return_value=mock_response
+            "ccswap.oauth.urllib.request.urlopen", return_value=mock_response
         ):
             outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
 
@@ -526,30 +570,226 @@ class TestTryRefreshOAuthCredentials:
 
     def test_invalid_grant_body_on_400_is_permanent(self):
         err = self._http_error(400, b'{"error": "invalid_grant"}')
-        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err):
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=err):
             outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
         assert outcome.credentials is None
         assert outcome.error == "invalid_grant"
 
     def test_400_without_marker_is_transient(self):
         err = self._http_error(400, b'{"error": "temporarily_unavailable"}')
-        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err):
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=err):
             outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
         assert outcome.error == "transient"
 
     def test_5xx_is_transient_even_with_marker(self):
         err = self._http_error(500, b'{"error": "invalid_grant"}')
-        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err):
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=err):
             outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
         assert outcome.error == "transient"
 
     def test_network_error_is_transient(self):
         with patch(
-            "claude_swap.oauth.urllib.request.urlopen",
+            "ccswap.oauth.urllib.request.urlopen",
             side_effect=urllib.error.URLError("dns"),
         ):
             outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
         assert outcome.error == "transient"
+
+    def test_no_reply_is_logged_with_the_generation(self, caplog):
+        """A refresh that got no reply may still have been consumed server-side,
+        so it must leave a trace the default log level keeps."""
+        import logging
+
+        creds = self._make_credentials()
+        with patch(
+            "ccswap.oauth.urllib.request.urlopen",
+            side_effect=TimeoutError("timed out"),
+        ), caplog.at_level(logging.WARNING, logger="ccswap"):
+            outcome = oauth.try_refresh_oauth_credentials(creds)
+
+        assert outcome.error == "transient"
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        msg = warnings[0].getMessage()
+        assert oauth.credential_fingerprint(creds)[:19] in msg
+        assert "TimeoutError" in msg
+        assert "ccswap add" in msg and "cswap --add-account" not in msg
+
+    def test_server_error_reply_is_logged_as_no_reply(self, caplog):
+        """A 5xx is no verdict on the grant: a gateway can report an error for
+        a request the origin already acted on."""
+        import logging
+
+        for code in (502, 503, 504):
+            caplog.clear()
+            with patch(
+                "ccswap.oauth.urllib.request.urlopen",
+                side_effect=self._http_error(code, b"upstream error"),
+            ), caplog.at_level(logging.WARNING, logger="ccswap"):
+                outcome = oauth.try_refresh_oauth_credentials(
+                    self._make_credentials()
+                )
+            assert outcome.error == "transient"
+            warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+            assert len(warnings) == 1
+            assert f"HTTP {code}" in warnings[0].getMessage()
+
+    def test_unreadable_reply_keeps_its_bytes_out_of_the_log(self, caplog):
+        """A decode error's repr is the reply body, and a reply body can hold
+        tokens: every line names the exception type and nothing more."""
+        import logging
+
+        mock_response = MagicMock()
+        mock_response.read.return_value = b'\xff{"refresh_token": "leak-me"}'
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+
+        with patch(
+            "ccswap.oauth.urllib.request.urlopen", return_value=mock_response
+        ), caplog.at_level(logging.DEBUG, logger="ccswap"):
+            outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
+
+        assert outcome.error == "transient"
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "UnicodeDecodeError" in warnings[0].getMessage()
+        # The debug line too: with --debug it reaches the console and the file.
+        assert caplog.records
+        assert not [r for r in caplog.records if "leak-me" in r.getMessage()]
+
+    def test_a_request_that_never_left_is_not_logged(self, caplog):
+        """A failed name lookup, a refused connection or a rejected
+        certificate happens before any byte is written: no grant can have been
+        spent, and an offline machine must not fill the log."""
+        import logging
+        import socket
+
+        for cause in (
+            socket.gaierror(11001, "getaddrinfo failed"),
+            ConnectionRefusedError(10061, "refused"),
+            ssl.SSLCertVerificationError("self-signed certificate"),
+            "no host given",
+        ):
+            with patch(
+                "ccswap.oauth.urllib.request.urlopen",
+                side_effect=urllib.error.URLError(cause),
+            ), caplog.at_level(logging.INFO, logger="ccswap"):
+                outcome = oauth.try_refresh_oauth_credentials(
+                    self._make_credentials()
+                )
+            assert outcome.error == "transient"
+        assert not caplog.records
+
+    def test_a_failure_while_connecting_or_sending_leaves_delivery_open(
+        self, caplog
+    ):
+        """urllib reports a failed connect and a failed write the same way, so
+        a timeout or a reset there says what was seen and no more. INFO: the
+        default log keeps it, and it is not the no-reply warning."""
+        import logging
+
+        creds = self._make_credentials()
+        for cause in (TimeoutError("timed out"), ConnectionResetError(54, "reset")):
+            caplog.clear()
+            with patch(
+                "ccswap.oauth.urllib.request.urlopen",
+                side_effect=urllib.error.URLError(cause),
+            ), caplog.at_level(logging.INFO, logger="ccswap"):
+                outcome = oauth.try_refresh_oauth_credentials(creds)
+            assert outcome.error == "transient"
+            [record] = caplog.records
+            assert record.levelno == logging.INFO
+            message = record.getMessage()
+            assert oauth.credential_fingerprint(creds)[:19] in message
+            assert type(cause).__name__ in message
+            assert "unknown" in message
+            assert "spent" not in message
+
+    @pytest.mark.parametrize("code, warned", [(502, True), (400, False)])
+    def test_an_error_reply_that_stops_mid_read_is_transient(
+        self, caplog, code, warned
+    ):
+        """A gateway can drop the connection while the error body is read.
+        That must come back as an outcome, not raise through the caller."""
+        import http.client
+        import logging
+
+        err = self._http_error(code, b"")
+        err.read = MagicMock(side_effect=http.client.IncompleteRead(b"par"))
+
+        with patch(
+            "ccswap.oauth.urllib.request.urlopen", side_effect=err
+        ), caplog.at_level(logging.DEBUG, logger="ccswap"):
+            outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
+
+        assert outcome.error == "transient"
+        assert outcome.credentials is None
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert bool(warnings) is warned
+        assert "IncompleteRead" in caplog.text
+
+    def test_reply_text_stays_out_of_the_log_at_every_level(self, caplog):
+        """The error body is whatever a server or a proxy chose to send, and
+        --debug output gets pasted into issues: only the status, a known
+        OAuth error code and exception types are logged."""
+        import logging
+
+        failures = (
+            self._http_error(
+                400, b'{"error": "invalid_request", "error_description": "MARKER"}'
+            ),
+            self._http_error(400, b'{"error": "MARKER"}'),
+            self._http_error(400, b'{"error": {"nested": "MARKER"}}'),
+            self._http_error(503, b"<html>MARKER</html>"),
+            urllib.error.URLError("MARKER"),
+        )
+        with caplog.at_level(logging.DEBUG, logger="ccswap"):
+            for failure in failures:
+                with patch(
+                    "ccswap.oauth.urllib.request.urlopen", side_effect=failure
+                ):
+                    outcome = oauth.try_refresh_oauth_credentials(
+                        self._make_credentials()
+                    )
+                assert outcome.error == "transient"
+
+        assert "MARKER" not in caplog.text
+        assert "HTTP 400, error invalid_request" in caplog.text
+        assert "HTTP 400, error unrecognised" in caplog.text
+
+    def test_answered_refresh_is_not_logged_as_no_reply(self, caplog):
+        """A 4xx is the server's answer to the request, whatever it says."""
+        import logging
+
+        for err in (
+            self._http_error(400, b'{"error": "invalid_grant"}'),
+            self._http_error(400, b'{"error": "temporarily_unavailable"}'),
+            self._http_error(429, b"slow down"),
+        ):
+            with patch(
+                "ccswap.oauth.urllib.request.urlopen", side_effect=err
+            ), caplog.at_level(logging.WARNING, logger="ccswap"):
+                oauth.try_refresh_oauth_credentials(self._make_credentials())
+        assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+
+    def test_waits_30s_for_the_reply_unless_the_caller_bounds_it(self):
+        """The default budget reaches urlopen; a caller that passes its own, as
+        the active-account refresh does under the account lock, gets that."""
+        seen = []
+
+        def mock_urlopen(req, timeout=0):
+            seen.append(timeout)
+            raise urllib.error.URLError("down")
+
+        with patch(
+            "ccswap.oauth.urllib.request.urlopen", side_effect=mock_urlopen
+        ):
+            oauth.try_refresh_oauth_credentials(self._make_credentials())
+            oauth.try_refresh_oauth_credentials(
+                self._make_credentials(), timeout_s=6.0
+            )
+        assert oauth.OAUTH_REFRESH_TIMEOUT_S == 30.0
+        assert seen == [30.0, 6.0]
 
     def test_missing_refresh_token_is_permanent(self):
         creds = json.dumps({"claudeAiOauth": {"accessToken": "a", "expiresAt": 0}})
@@ -565,7 +805,7 @@ class TestTryRefreshOAuthCredentials:
 
     def test_wrapper_returns_none_on_failure(self):
         err = self._http_error(400, b'{"error": "invalid_grant"}')
-        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err):
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=err):
             assert oauth.refresh_oauth_credentials(self._make_credentials()) is None
 
 
@@ -583,7 +823,7 @@ class TestBuildTokenStatus:
             }
         })
 
-        with patch("claude_swap.oauth.datetime") as mock_dt:
+        with patch("ccswap.oauth.datetime") as mock_dt:
             mock_dt.fromisoformat = datetime.fromisoformat
             mock_dt.fromtimestamp = datetime.fromtimestamp
             mock_dt.now.return_value = fixed_now
@@ -668,7 +908,7 @@ class TestFetchUsageForAccount:
                 return usage_resp
             raise AssertionError(f"Unexpected URL: {req.full_url}")
 
-        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
             result = oauth.fetch_usage_for_account(
                 "1", "test@example.com", credentials,
                 is_active=False,
@@ -712,7 +952,7 @@ class TestFetchUsageForAccount:
                 return usage_resp
             raise AssertionError(f"Unexpected URL: {req.full_url}")
 
-        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
             result = oauth.fetch_usage_for_account(
                 "2", "test@example.com", credentials,
                 is_active=False,
@@ -738,8 +978,8 @@ class TestFetchUsageForAccount:
                 return usage_resp
             raise AssertionError(f"Unexpected URL: {req.full_url}")
 
-        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=mock_urlopen), \
-             patch("claude_swap.oauth.refresh_oauth_credentials") as refresh_mock:
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=mock_urlopen), \
+             patch("ccswap.oauth.refresh_oauth_credentials") as refresh_mock:
             result = oauth.fetch_usage_for_account(
                 "1", "test@example.com", credentials,
                 is_active=False,
@@ -765,7 +1005,7 @@ class TestFetchUsageForAccount:
                 )
             raise AssertionError(f"Unexpected URL: {req.full_url}")
 
-        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
             result = oauth.fetch_usage_for_account(
                 "1", "test@example.com", credentials,
                 is_active=False,
@@ -801,7 +1041,7 @@ class TestFetchUsageForAccount:
                 return usage_resp
             raise AssertionError(f"Unexpected URL: {req.full_url}")
 
-        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
             result = oauth.fetch_usage_for_account(
                 "1", "test@example.com", credentials,
                 is_active=False,
@@ -837,7 +1077,7 @@ class TestFetchUsageForAccount:
                 )
             raise AssertionError(f"Unexpected URL: {req.full_url}")
 
-        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
             result = oauth.fetch_usage_for_account(
                 "1", "test@example.com", credentials,
                 is_active=True,
@@ -865,7 +1105,7 @@ class TestFetchUsageForAccount:
             raise AssertionError(f"Unexpected URL: {req.full_url}")
 
         persist_mock = MagicMock()
-        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
             result = oauth.fetch_usage_for_account(
                 "1", "test@example.com", credentials,
                 is_active=True,
@@ -886,12 +1126,12 @@ class TestFetchUsageForAccount:
         def boom(acct_num, acct_email, creds):
             raise RuntimeError("disk exploded")
 
-        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+        with caplog.at_level(logging.WARNING, logger="ccswap"):
             oauth._persist(boom, "1", "test@example.com", "{}")
 
         warning_records = [
             r for r in caplog.records
-            if r.levelno == logging.WARNING and r.name == "claude-swap"
+            if r.levelno == logging.WARNING and r.name == "ccswap"
         ]
         assert len(warning_records) == 1
         msg = warning_records[0].getMessage()
@@ -911,8 +1151,9 @@ class TestClassifyUsageError:
     """Test _classify_usage_error kinds and Retry-After parsing."""
 
     @staticmethod
-    def _http_error(code: int, headers: dict | None = None):
+    def _http_error(code: int, headers: dict | None = None, body: bytes | None = None):
         import email.message
+        import io
         hdrs = None
         if headers is not None:
             hdrs = email.message.Message()
@@ -920,13 +1161,31 @@ class TestClassifyUsageError:
                 hdrs[k] = v
         return urllib.error.HTTPError(
             url="https://api.anthropic.com/api/oauth/usage",
-            code=code, msg="err", hdrs=hdrs, fp=None,
+            code=code, msg="err", hdrs=hdrs,
+            fp=None if body is None else io.BytesIO(body),
         )
 
     def test_http_codes(self):
         assert oauth._classify_usage_error(self._http_error(429))[0] == "http-429"
         assert oauth._classify_usage_error(self._http_error(500))[0] == "http-500"
         assert oauth._classify_usage_error(self._http_error(401))[0] == "http-401"
+
+    ORG = "oauth_not_allowed_for_organization"
+    ORG_BODY = json.dumps({"error": {"details": {"error_code": ORG}}}).encode()
+
+    @pytest.mark.parametrize("code, body, kind", [
+        (403, ORG_BODY, ORG),
+        (401, ORG_BODY, "http-401"),
+        (403, None, "http-403"),
+        (403, b"<html>forbidden</html>", "http-403"),
+        (403, b'{"error": "x"}', "http-403"),
+    ])
+    def test_403_org_oauth_policy_names_itself(self, code, body, kind):
+        """A 403 whose body carries the server's org-policy code is told apart
+        from every other 403; an unreadable or differently shaped body, and any
+        other status, keep ``http-<code>``. Retry-After rides along either way."""
+        err = self._http_error(code, {"Retry-After": "7"}, body)
+        assert oauth._classify_usage_error(err) == (kind, 7.0)
 
     def test_retry_after_seconds(self):
         kind, retry = oauth._classify_usage_error(
@@ -964,6 +1223,25 @@ class TestClassifyUsageError:
             urllib.error.URLError(ConnectionRefusedError())
         )[0] == "network"
 
+    @pytest.mark.parametrize("reason, kind", [
+        (ssl.SSLCertVerificationError(1, "certificate verify failed"), "tls-cert"),
+        (ssl.SSLEOFError("EOF occurred in violation of protocol"), "network"),
+        (ssl.SSLError("wrong version number"), "network"),
+    ])
+    def test_refused_certificate_is_told_apart(self, reason, kind):
+        """Only a certificate the client refused is ``tls-cert``; a TLS failure
+        of any other class stays ``network``, since no CA repairs it."""
+        err = urllib.error.URLError(reason)
+        assert oauth._classify_usage_error(err) == (kind, None)
+
+    def test_refused_certificate_shows_its_remedy(self):
+        """The unavailable line names the fix, not the bare kind."""
+        from ccswap.switcher import _usage_entry_lines
+        from ccswap.usage_store import UsageEntry
+
+        (line,) = _usage_entry_lines(UsageEntry(last_error="tls-cert"))
+        assert "SSL_CERT_FILE" in line and "tls-cert" not in line
+
     def test_bad_response(self):
         try:
             json.loads("not json")
@@ -972,6 +1250,101 @@ class TestClassifyUsageError:
 
     def test_fallback_type_name(self):
         assert oauth._classify_usage_error(ValueError("x"))[0] == "ValueError"
+
+
+class TestUsageRequestLog:
+    """``request_usage_data`` logs one INFO line per request when asked
+    (outcome, token tag, slot, process, request and cf-ray ids), never reads a
+    body for it, and changes nothing it returns or raises."""
+
+    TOKEN = "sk-ant-oat01-secret"
+    TAG = hashlib.sha256(TOKEN.encode()).hexdigest()[:12]
+    RATE = json.dumps({"type": "error", "error": {
+        "type": "rate_limit_error", "message": "Slow down",
+    }}).encode()
+    HTTP = staticmethod(TestClassifyUsageError._http_error)
+
+    def _request(self, caplog, **urlopen):
+        """Run one request: its INFO lines and what it raised."""
+        raised = None
+        with patch("ccswap.oauth.urllib.request.urlopen", **urlopen), \
+                caplog.at_level(logging.INFO, logger="ccswap"):
+            try:
+                oauth.request_usage_data(self.TOKEN, request_log=True, slot="7")
+            except Exception as e:
+                raised = e
+        return [r.getMessage() for r in caplog.records if r.levelno == logging.INFO], raised
+
+    @staticmethod
+    def _ok(headers=None):
+        resp = MagicMock(status=200, headers=headers or {})
+        resp.read.return_value = b'{"ok": 1}'
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = False
+        return resp
+
+    def test_success_logs_one_line(self, caplog):
+        (line,), raised = self._request(
+            caplog, return_value=self._ok({"request-id": "req_ok", "cf-ray": "9a8b7c6d-xy"}),
+        )
+        assert raised is None
+        for part in ("http-200", self.TAG, "slot 7", f"pid {os.getpid()}", "request-id req_ok",
+                     "cf-ray 9a8b7c6d-xy"):
+            assert part in line
+        assert self.TOKEN not in line
+
+    @pytest.mark.parametrize("err, present, absent", [
+        (HTTP(429, {"request-id": "req_abc\nforged", "X-Request-Id": "xr_1", "Retry-After": "3600"}, RATE),
+         ["http-429", "request-id req_abc", "x-request-id xr_1", "retry-after 3600"],
+         ["rate_limit_error", "Slow down"]),
+        (HTTP(500, {"request-id": "req_5"}, RATE), ["http-500", "request-id req_5"],
+         ["rate_limit_error", "retry-after"]),
+        (TimeoutError(), ["TimeoutError"], []),
+        (urllib.error.URLError(TimeoutError()), ["URLError"], []),
+    ])
+    def test_failure_logs_one_line_and_reraises(self, caplog, err, present, absent):
+        """No body is read, and a log line never carries a newline."""
+        (line,), raised = self._request(caplog, side_effect=err)
+        assert raised is err
+        assert not isinstance(err, urllib.error.HTTPError) or err.fp.tell() == 0
+        assert self.TAG in line and self.TOKEN not in line and "\n" not in line
+        assert all(p in line for p in present)
+        assert not any(a in line for a in absent)
+
+    def test_default_logs_nothing(self, caplog):
+        """The trace is opt-in: a plain call sends one request and logs nothing."""
+        with patch("ccswap.oauth.urllib.request.urlopen", return_value=self._ok()), \
+                caplog.at_level(logging.DEBUG, logger="ccswap"):
+            assert oauth.request_usage_data(self.TOKEN) == {"ok": 1}
+        assert caplog.records == []
+
+    @pytest.mark.parametrize("urlopen", [{"side_effect": HTTP(401)}, {"return_value": _ok()}])
+    def test_a_failing_log_line_changes_nothing(self, urlopen):
+        with patch.object(oauth._logger, "info", side_effect=RuntimeError("boom")), \
+                patch("ccswap.oauth.urllib.request.urlopen", **urlopen):
+            if "side_effect" in urlopen:
+                with pytest.raises(urllib.error.HTTPError) as raised:
+                    oauth.request_usage_data(self.TOKEN, request_log=True)
+                assert raised.value is urlopen["side_effect"]
+            else:
+                assert oauth.request_usage_data(self.TOKEN, request_log=True) == {"ok": 1}
+
+    @pytest.mark.parametrize("code, headers, body, error, retry_after", [
+        (429, {"Retry-After": "3600"}, RATE, "http-429", 3600.0),
+        (403, {}, TestClassifyUsageError.ORG_BODY, TestClassifyUsageError.ORG, None),
+    ])
+    def test_outcome_is_unchanged(self, caplog, code, headers, body, error, retry_after):
+        """The log line leaves the 403 body for ``_classify_usage_error``, and
+        ``try_fetch_usage_for_account`` passes the option and its slot on."""
+        with patch("ccswap.oauth.urllib.request.urlopen",
+                   side_effect=self.HTTP(code, headers, body)), \
+                caplog.at_level(logging.INFO, logger="ccswap"):
+            outcome = oauth.try_fetch_usage_for_account(
+                "1", "a@b.c", TestTryFetchUsageOutcome._make_credentials(), is_active=False,
+                request_log=True,
+            )
+        assert (outcome.error, outcome.retry_after_s) == (error, retry_after)
+        assert "slot 1" in caplog.text
 
 
 class TestTryFetchUsageOutcome:
@@ -999,7 +1372,7 @@ class TestTryFetchUsageOutcome:
         resp.__enter__ = lambda s: s
         resp.__exit__ = MagicMock(return_value=False)
 
-        with patch("claude_swap.oauth.urllib.request.urlopen", return_value=resp):
+        with patch("ccswap.oauth.urllib.request.urlopen", return_value=resp):
             outcome = oauth.try_fetch_usage_for_account(
                 "1", "a@b.c", self._make_credentials(), is_active=False,
             )
@@ -1016,8 +1389,8 @@ class TestTryFetchUsageOutcome:
             hdrs=hdrs, fp=None,
         )
         with (
-            patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err),
-            caplog.at_level(logging.WARNING, logger="claude-swap"),
+            patch("ccswap.oauth.urllib.request.urlopen", side_effect=err),
+            caplog.at_level(logging.WARNING, logger="ccswap"),
         ):
             outcome = oauth.try_fetch_usage_for_account(
                 "1", "a@b.c", self._make_credentials(), is_active=False,
@@ -1050,8 +1423,8 @@ class TestTryFetchUsageOutcome:
             hdrs=hdrs, fp=None,
         )
         with (
-            patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err),
-            caplog.at_level(logging.WARNING, logger="claude-swap"),
+            patch("ccswap.oauth.urllib.request.urlopen", side_effect=err),
+            caplog.at_level(logging.WARNING, logger="ccswap"),
         ):
             outcome = oauth.try_fetch_usage_for_account(
                 "1", "a@b.c", self._make_credentials(), is_active=False,
@@ -1068,7 +1441,7 @@ class TestTryFetchUsageOutcome:
 
     def test_timeout_outcome(self):
         with patch(
-            "claude_swap.oauth.urllib.request.urlopen",
+            "ccswap.oauth.urllib.request.urlopen",
             side_effect=urllib.error.URLError(TimeoutError()),
         ):
             outcome = oauth.try_fetch_usage_for_account(
@@ -1081,6 +1454,717 @@ class TestTryFetchUsageOutcome:
             "1", "a@b.c", json.dumps({"claudeAiOauth": {}}), is_active=False,
         )
         assert outcome.error == "no-access-token"
+
+
+def _headers(values: dict):
+    import email.message
+    hdrs = email.message.Message()
+    for key, value in values.items():
+        hdrs[key] = value
+    return hdrs
+
+
+# Shape measured on a live setup-token account (values illustrative).
+_UNIFIED_HEADERS = {
+    "anthropic-ratelimit-unified-status": "allowed",
+    "anthropic-ratelimit-unified-5h-status": "allowed",
+    "anthropic-ratelimit-unified-5h-utilization": "0.34",
+    "anthropic-ratelimit-unified-5h-reset": "1790766000",
+    "anthropic-ratelimit-unified-7d-status": "allowed",
+    "anthropic-ratelimit-unified-7d-utilization": "0.6",
+    "anthropic-ratelimit-unified-7d-reset": "1791154800",
+    "anthropic-ratelimit-unified-representative-claim": "five_hour",
+}
+
+
+class TestIsSetupToken:
+    def test_add_token_shape(self):
+        assert oauth.is_setup_token(
+            {"accessToken": "t", "scopes": ["user:inference"]}
+        )
+
+    def test_login_with_refresh_token_is_not(self):
+        assert not oauth.is_setup_token({
+            "accessToken": "t",
+            "refreshToken": "r",
+            "scopes": ["user:inference"],
+        })
+
+    def test_profile_scope_is_not(self):
+        assert not oauth.is_setup_token({
+            "accessToken": "t",
+            "scopes": ["user:inference", "user:profile"],
+        })
+
+    def test_missing_scopes_is_not(self):
+        # Unknown provenance: keep the endpoint's answer, don't spend quota.
+        assert not oauth.is_setup_token({"accessToken": "t"})
+        assert not oauth.is_setup_token(None)
+
+
+class TestParseUnifiedRatelimitHeaders:
+    def test_maps_fractions_and_epochs_to_usage_api_shape(self):
+        data = oauth.parse_unified_ratelimit_headers(_headers(_UNIFIED_HEADERS))
+        assert data["five_hour"]["utilization"] == 34.0
+        assert data["seven_day"]["utilization"] == 60.0
+        assert datetime.fromisoformat(
+            data["five_hour"]["resets_at"]
+        ).timestamp() == 1790766000
+        # Feeds build_usage_result unchanged.
+        usage = oauth.build_usage_result(data)
+        assert usage["five_hour"]["pct"] == 34.0
+        assert usage["seven_day"]["pct"] == 60.0
+        assert "clock" in usage["seven_day"]
+        assert "scoped" not in usage
+
+    def test_missing_window_is_left_out(self):
+        values = {
+            k: v for k, v in _UNIFIED_HEADERS.items() if "-7d-" not in k
+        }
+        data = oauth.parse_unified_ratelimit_headers(_headers(values))
+        assert set(data) == {"five_hour"}
+
+    def test_unusable_reset_keeps_utilization(self):
+        values = dict(_UNIFIED_HEADERS)
+        values["anthropic-ratelimit-unified-5h-reset"] = "soon"
+        data = oauth.parse_unified_ratelimit_headers(_headers(values))
+        assert data["five_hour"] == {"utilization": 34.0}
+
+    def test_no_headers(self):
+        assert oauth.parse_unified_ratelimit_headers(_headers({})) == {}
+
+    def test_fable_7d_oi_becomes_the_fable_scoped_window(self):
+        values = dict(_UNIFIED_HEADERS)
+        values["anthropic-ratelimit-unified-7d_oi-utilization"] = "0.82"
+        values["anthropic-ratelimit-unified-7d_oi-reset"] = "1791154800"
+        usage = oauth.build_usage_result(
+            oauth.parse_unified_ratelimit_headers(_headers(values))
+        )
+        [fable] = usage["scoped"]
+        assert fable["name"] == "Fable"
+        assert fable["pct"] == 82.0
+        assert datetime.fromisoformat(fable["resets_at"]).timestamp() == 1791154800
+
+    def test_rejected_status_is_kept(self):
+        values = dict(_UNIFIED_HEADERS)
+        values["anthropic-ratelimit-unified-status"] = "rejected"
+        values["anthropic-ratelimit-unified-reset"] = "1790766000"
+        data = oauth.parse_unified_ratelimit_headers(_headers(values))
+        assert datetime.fromisoformat(
+            data["rejected"]["resets_at"]
+        ).timestamp() == 1790766000
+
+
+class TestSetupTokenHeaderProbe:
+    """Setup-token accounts: the usage endpoint cannot read them, so usage is
+    read from the rate-limit headers of a 1-token model request (opt-in)."""
+
+    TOKEN = "sk-ant-oat01-secret-token"
+    USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+
+    def _creds(self) -> str:
+        return json.dumps({"claudeAiOauth": {
+            "accessToken": self.TOKEN, "scopes": ["user:inference"],
+        }})
+
+    def _endpoint_error(self, code: int = 429):
+        return urllib.error.HTTPError(
+            self.USAGE_URL, code, "Too Many",
+            hdrs=_headers({"Retry-After": "318"}), fp=None,
+        )
+
+    @staticmethod
+    def _ok(headers: dict):
+        resp = MagicMock()
+        resp.headers = _headers(headers)
+        resp.__enter__ = lambda s: s
+        resp.__exit__ = MagicMock(return_value=False)
+        return resp
+
+    def _route(self, endpoint, probe):
+        """urlopen fake: ``endpoint``/``probe`` are a response or an
+        exception for the usage GET and the messages POST respectively."""
+        calls: list = []
+
+        def fake_urlopen(req, timeout=None):
+            calls.append(req)
+            result = probe if req.full_url == oauth.USAGE_PROBE_URL else endpoint
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        return fake_urlopen, calls
+
+    def _fetch(self, fake_urlopen, creds=None, header_probe=True, **kw):
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=fake_urlopen):
+            return oauth.try_fetch_usage_for_account(
+                "3", "a@b.c", creds or self._creds(),
+                is_active=kw.pop("is_active", False),
+                header_probe=header_probe, **kw,
+            )
+
+    def _probe_429(self, values: dict):
+        return urllib.error.HTTPError(
+            oauth.USAGE_PROBE_URL, 429, "Too Many",
+            hdrs=_headers(values), fp=None,
+        )
+
+    def test_setup_token_skips_the_endpoint_and_probes(self, caplog):
+        import logging
+        fake, calls = self._route(
+            self._endpoint_error(), self._ok(_UNIFIED_HEADERS)
+        )
+        with caplog.at_level(logging.DEBUG, logger="ccswap"):
+            outcome = self._fetch(fake)
+
+        assert outcome.error is None
+        assert outcome.retry_after_s is None
+        assert outcome.usage["five_hour"]["pct"] == 34.0
+        assert outcome.usage["seven_day"]["pct"] == 60.0
+        assert outcome.usage["source"] == oauth.USAGE_SOURCE_HEADERS
+        assert "rejected" not in outcome.usage
+        # Never the usage endpoint: its inference-only scope cannot read it.
+        # One request: the Fable probe is an opt-in of its own.
+        assert [c.full_url for c in calls] == [oauth.USAGE_PROBE_URL]
+        assert "scoped" not in outcome.usage
+        probe = calls[0]
+        assert probe.get_method() == "POST"
+        assert probe.get_header("Authorization") == f"Bearer {self.TOKEN}"
+        assert probe.get_header("Anthropic-beta") == oauth.OAUTH_BETA_HEADER
+        assert probe.get_header("Anthropic-version") == "2023-06-01"
+        assert probe.get_header("User-agent") == f"ccswap/{__version__}"
+        body = json.loads(probe.data)
+        assert body["model"] == oauth.USAGE_PROBE_MODEL
+        assert body["max_tokens"] == 1
+        messages = [r.getMessage() for r in caplog.records]
+        assert not any(
+            r.levelno >= logging.WARNING for r in caplog.records
+        )
+        assert not any(self.TOKEN in m for m in messages)
+
+    def _route_by_model(self, by_model: dict):
+        """urlopen fake answering each probe by its request's model."""
+        calls: list = []
+
+        def fake_urlopen(req, timeout=None):
+            calls.append(req)
+            assert req.full_url == oauth.USAGE_PROBE_URL
+            result = by_model[json.loads(req.data)["model"]]
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        return fake_urlopen, calls
+
+    FABLE = "claude-fable-5-1"
+
+    @staticmethod
+    def _now() -> float:
+        return datetime.now(timezone.utc).timestamp()
+
+    def _fable_headers(self, reset_in_s: int = 3 * 86400, **overrides) -> dict:
+        """A Fable response's unified headers: the main ones plus its
+        ``7d_oi`` bucket, resetting ``reset_in_s`` from now. ``overrides``
+        are header-name suffixes; None removes one."""
+        values = {
+            **_UNIFIED_HEADERS,
+            "anthropic-ratelimit-unified-7d_oi-status": "allowed_warning",
+            "anthropic-ratelimit-unified-7d_oi-utilization": "0.97",
+            "anthropic-ratelimit-unified-7d_oi-reset": str(
+                int(self._now()) + reset_in_s
+            ),
+        }
+        for suffix, value in overrides.items():
+            key = f"anthropic-ratelimit-unified-{suffix.replace('__', '-')}"
+            if value is None:
+                values.pop(key, None)
+            else:
+                values[key] = value
+        return values
+
+    FABLE_CLAIM = "seven_day_overage_included"  # Claude Code's "Fable limit"
+
+    def _fable_refused(self, values: dict, claim: str | None = FABLE_CLAIM):
+        """A 429 whose unified status is ``rejected``, naming ``claim`` as
+        the limit that refused (None: no claim header)."""
+        values = {**values, "anthropic-ratelimit-unified-status": "rejected"}
+        key = "anthropic-ratelimit-unified-representative-claim"
+        if claim is None:
+            values.pop(key, None)
+        else:
+            values[key] = claim
+        return self._probe_429(values)
+
+    def _fable_fetch(self, fable, main=None, **kw):
+        """A fetch with ``usage.fableProbe`` on. Returns ``(outcome, models
+        asked)``; ``fable``/``main`` are a response or an exception."""
+        fake, calls = self._route_by_model({
+            oauth.USAGE_PROBE_MODEL: main or self._ok(_UNIFIED_HEADERS),
+            self.FABLE: fable,
+        })
+        outcome = self._fetch(fake, scoped_probe=True, **kw)
+        return outcome, [json.loads(c.data)["model"] for c in calls]
+
+    @staticmethod
+    def _ts(iso: str) -> float:
+        return datetime.fromisoformat(iso).timestamp()
+
+    def test_fable_bucket_is_read_from_a_fable_probe(self):
+        """The Haiku probe never carries ``7d_oi``; the Fable probe does."""
+        outcome, asked = self._fable_fetch(self._ok(self._fable_headers()))
+        usage = outcome.usage
+        assert asked == [oauth.USAGE_PROBE_MODEL, self.FABLE]
+        assert usage["seven_day"]["pct"] == 60.0
+        [fable] = usage["scoped"]
+        assert (fable["name"], fable["pct"]) == ("Fable", 97.0)
+        assert fable["resets_at"]
+        # A bucket with room is asked about again on the next poll.
+        assert "probe_after" not in fable
+
+    def test_refused_fable_reads_at_its_limit_whatever_its_pct(self):
+        """A rejected Fable probe at 97% is Fable unavailable until its
+        bucket resets; 5h/7d stay the main probe's and the account is not
+        rejected. Retry-After sets when to ask again, not the row's reset."""
+        values = self._fable_headers(**{"7d_oi__status": "rejected"})
+        values["Retry-After"] = "600"
+        before = self._now()
+        outcome, _ = self._fable_fetch(self._fable_refused(values))
+        usage = outcome.usage
+        assert usage["five_hour"]["pct"] == 34.0
+        assert usage["seven_day"]["pct"] == 60.0
+        assert "rejected" not in usage
+        [fable] = usage["scoped"]
+        assert (fable["name"], fable["pct"]) == ("Fable", 100.0)
+        assert self._ts(fable["resets_at"]) == int(
+            values["anthropic-ratelimit-unified-7d_oi-reset"]
+        )
+        assert before + 600 <= self._ts(fable["probe_after"]) <= before + 660
+        assert oauth.account_headroom(usage) == 40.0
+        assert oauth.account_headroom(usage, ["Fable"]) == 0.0
+
+    def test_refused_fable_without_a_utilization_still_shows_its_row(self):
+        """No utilization header: the row stays, at 100%, resetting at the
+        bucket's own reset, which is also when it is asked about again."""
+        reset = int(self._now()) + 2 * 86400
+        outcome, _ = self._fable_fetch(self._fable_refused({
+            "anthropic-ratelimit-unified-7d_oi-reset": str(reset),
+            "anthropic-ratelimit-unified-reset": str(reset - 3600),
+        }))
+        [fable] = outcome.usage["scoped"]
+        assert fable["pct"] == 100.0
+        assert self._ts(fable["resets_at"]) == reset
+        assert self._ts(fable["probe_after"]) == reset
+
+    @pytest.mark.parametrize("claim", [FABLE_CLAIM, None])
+    def test_refused_fable_falls_back_to_the_unified_reset(self, claim):
+        reset = int(self._now()) + 86400
+        outcome, _ = self._fable_fetch(self._fable_refused({
+            "anthropic-ratelimit-unified-reset": str(reset),
+        }, claim))
+        [fable] = outcome.usage["scoped"]
+        assert fable["pct"] == 100.0
+        assert self._ts(fable["resets_at"]) == reset
+        assert self._ts(fable["probe_after"]) == reset
+
+    def test_refused_fable_naming_no_deadline_is_asked_again_later(self):
+        """Neither a reset nor a Retry-After: the row has no reset to show,
+        and the next request waits the fallback interval."""
+        from ccswap.poll_policy import SCOPED_PROBE_RETRY_S
+
+        before = self._now()
+        outcome, _ = self._fable_fetch(self._fable_refused({}))
+        [fable] = outcome.usage["scoped"]
+        assert fable["pct"] == 100.0
+        assert "resets_at" not in fable
+        after = self._ts(fable["probe_after"])
+        assert before + SCOPED_PROBE_RETRY_S <= after <= before + SCOPED_PROBE_RETRY_S + 60
+
+    @pytest.mark.parametrize("overrides, pct", [
+        # Served past the limit: Claude Code 2.1.322 reads this pair as the
+        # request running on usage credits.
+        pytest.param(
+            {"status": "rejected", "overage__status": "allowed",
+             "representative__claim": FABLE_CLAIM}, 100.0,
+            id="served-on-credits",
+        ),
+        pytest.param({"7d_oi__status": "rejected"}, 100.0, id="bucket-status"),
+        pytest.param({"7d_oi__utilization": "1.0"}, 100.0, id="at-100"),
+        pytest.param({"7d_oi__utilization": "1.2"}, 120.0, id="past-100"),
+    ])
+    def test_a_served_fable_response_can_say_the_bucket_is_spent(
+        self, overrides, pct
+    ):
+        headers = self._fable_headers(**overrides)
+        outcome, _ = self._fable_fetch(self._ok(headers))
+        usage = outcome.usage
+        [fable] = usage["scoped"]
+        assert fable["pct"] == pct
+        reset = int(headers["anthropic-ratelimit-unified-7d_oi-reset"])
+        assert self._ts(fable["resets_at"]) == reset
+        assert self._ts(fable["probe_after"]) == reset
+        # One model's bucket says nothing about the account's own windows.
+        assert "rejected" not in usage
+        assert oauth.account_headroom(usage) == 40.0
+
+    @pytest.mark.parametrize("claim", [
+        # The account's own window filled between the two probes.
+        "five_hour", "seven_day",
+        # The usage credits ran out, as Claude Code 2.1.322 names that limit.
+        "overage",
+        "seven_day_opus", "a_limit_added_later",
+    ])
+    @pytest.mark.parametrize("served", [False, True])
+    def test_a_rejection_naming_another_limit_is_not_fables(self, claim, served):
+        """Only Fable's own claim, or none, makes the unified status speak
+        for Fable's bucket. Under any other the row keeps its own figure
+        and is asked about again: a bucket wrongly paused stays wrong for
+        days, one wrongly asked about is corrected by the next poll."""
+        headers = self._fable_headers(
+            status="rejected", representative__claim=claim,
+            **{"7d_oi__utilization": "0.4", "7d_oi__status": "allowed"},
+        )
+        headers["Retry-After"] = "600"
+        fable = self._ok(headers) if served else self._probe_429(headers)
+        outcome, _ = self._fable_fetch(fable)
+        [row] = outcome.usage["scoped"]
+        assert row["pct"] == 40.0
+        assert "probe_after" not in row
+        assert "rejected" not in outcome.usage
+
+    def test_another_limits_retry_after_is_not_fables_deadline(self):
+        """Spent by its own status, under a refusal the 5h window caused."""
+        headers = self._fable_headers(
+            status="rejected", **{"7d_oi__status": "rejected"},
+        )
+        headers["Retry-After"] = "600"
+        outcome, _ = self._fable_fetch(self._probe_429(headers))
+        [row] = outcome.usage["scoped"]
+        assert row["pct"] == 100.0
+        assert self._ts(row["probe_after"]) == self._ts(row["resets_at"])
+
+    def _spent_reading(self, **refusal) -> dict:
+        """The stored reading after a refused Fable probe."""
+        values = self._fable_headers(**{"7d_oi__status": "rejected"})
+        values.update(refusal)
+        outcome, _ = self._fable_fetch(self._fable_refused(values))
+        return outcome.usage
+
+    def test_no_fable_request_while_the_stored_row_is_spent(self):
+        """The spent row is carried into the next reading as it is, and
+        only the main probe is sent."""
+        stored = self._spent_reading()
+        outcome, asked = self._fable_fetch(
+            self._ok(self._fable_headers()), last_usage=stored
+        )
+        assert asked == [oauth.USAGE_PROBE_MODEL]
+        [kept], [fable] = stored["scoped"], outcome.usage["scoped"]
+        for key in ("name", "pct", "resets_at", "probe_after"):
+            assert fable[key] == kept[key]
+        assert outcome.usage["seven_day"]["pct"] == 60.0
+        assert oauth.account_headroom(outcome.usage, ["Fable"]) == 0.0
+
+    def _stored_row(self, **changes) -> dict:
+        row = dict(self._spent_reading()["scoped"][0])
+        row.update(changes)
+        return {"scoped": [row], "source": oauth.USAGE_SOURCE_HEADERS}
+
+    @staticmethod
+    def _iso(ts: float) -> str:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+    def test_fable_is_asked_again_once_the_pause_ends(self):
+        stored = self._stored_row(probe_after=self._iso(self._now() - 1))
+        outcome, asked = self._fable_fetch(
+            self._ok(self._fable_headers(**{"7d_oi__utilization": "0.02"})),
+            last_usage=stored,
+        )
+        assert asked == [oauth.USAGE_PROBE_MODEL, self.FABLE]
+        [fable] = outcome.usage["scoped"]
+        assert fable["pct"] == 2.0
+        assert "probe_after" not in fable
+
+    @pytest.mark.parametrize("changes", [
+        pytest.param(
+            lambda now, iso: {"resets_at": iso(now - 1)}, id="its-reset-passed",
+        ),
+        pytest.param(
+            lambda now, iso: {"probe_after": iso(now + 30 * 86400)},
+            id="deadline-past-a-week",
+        ),
+        pytest.param(lambda now, iso: {"probe_after": "soon"}, id="unreadable-deadline"),
+        pytest.param(lambda now, iso: {"resets_at": "2026-13-45"}, id="unreadable-reset"),
+        pytest.param(lambda now, iso: {"pct": None}, id="no-figure"),
+    ])
+    def test_a_stored_row_that_cannot_be_trusted_is_not_kept(self, changes):
+        """Such a row pauses nothing: Fable is asked and the answer replaces
+        it (a reading imported from another machine can carry anything)."""
+        stored = self._stored_row(**changes(self._now(), self._iso))
+        outcome, asked = self._fable_fetch(
+            self._ok(self._fable_headers()), last_usage=stored
+        )
+        assert asked == [oauth.USAGE_PROBE_MODEL, self.FABLE]
+        assert [w["pct"] for w in outcome.usage["scoped"]] == [97.0]
+
+    def test_turning_the_fable_probe_off_drops_a_kept_row(self):
+        fake, calls = self._route_by_model({
+            oauth.USAGE_PROBE_MODEL: self._ok(_UNIFIED_HEADERS),
+        })
+        outcome = self._fetch(fake, last_usage=self._spent_reading())
+        assert len(calls) == 1
+        assert "scoped" not in outcome.usage
+
+    def test_bare_429_on_the_fable_probe_adds_no_row(self):
+        """No rejected status proves nothing about Fable, even with a
+        utilization header: the main reading stands alone."""
+        outcome, _ = self._fable_fetch(
+            self._probe_429({**self._fable_headers(), "Retry-After": "30"})
+        )
+        assert outcome.error is None
+        assert outcome.usage["seven_day"]["pct"] == 60.0
+        assert "scoped" not in outcome.usage
+
+    def _refused_main(self):
+        return self._probe_429({
+            **_UNIFIED_HEADERS,
+            "anthropic-ratelimit-unified-status": "rejected",
+            "Retry-After": "600",
+        })
+
+    def test_no_fable_probe_after_a_refused_main_probe(self):
+        outcome, asked = self._fable_fetch(
+            self._ok(self._fable_headers()), main=self._refused_main()
+        )
+        assert outcome.usage["rejected"]["retry_after_s"] == 600.0
+        assert "scoped" not in outcome.usage
+        assert asked == [oauth.USAGE_PROBE_MODEL]
+
+    def test_no_fable_probe_after_a_main_probe_served_past_its_limit(self):
+        """A served response can say ``rejected`` too (the account is on
+        usage credits): a Fable request would be the same."""
+        served = self._ok({
+            **_UNIFIED_HEADERS,
+            "anthropic-ratelimit-unified-status": "rejected",
+            "anthropic-ratelimit-unified-overage-status": "allowed",
+        })
+        outcome, asked = self._fable_fetch(
+            self._ok(self._fable_headers()), main=served
+        )
+        assert asked == [oauth.USAGE_PROBE_MODEL]
+        assert "rejected" in outcome.usage
+        assert "scoped" not in outcome.usage
+
+    @pytest.mark.parametrize("main", [
+        pytest.param(
+            {**_UNIFIED_HEADERS, "Retry-After": "600"}, id="readable-windows",
+        ),
+        # The reading then drops the account's windows and keeps the refusal.
+        pytest.param(
+            {"anthropic-ratelimit-unified-5h-status": "rejected",
+             "anthropic-ratelimit-unified-7d-utilization": "0.6"},
+            id="a-window-without-a-figure",
+        ),
+    ])
+    def test_a_spent_fable_row_survives_a_refused_main_probe(self, main):
+        """Otherwise the first reading after the refusal ends would ask
+        Fable again, inside its pause."""
+        stored = self._spent_reading()
+        refused = self._probe_429({
+            **main, "anthropic-ratelimit-unified-status": "rejected",
+        })
+        outcome, asked = self._fable_fetch(
+            self._ok(self._fable_headers()), main=refused, last_usage=stored,
+        )
+        usage = outcome.usage
+        assert asked == [oauth.USAGE_PROBE_MODEL]
+        [fable] = usage["scoped"]
+        assert fable["probe_after"] == stored["scoped"][0]["probe_after"]
+        # The kept row does not make a refused account look usable.
+        assert "rejected" in usage
+        assert oauth.account_headroom(usage) == 0.0
+        # The refusal has ended: Fable is still not asked.
+        _, asked = self._fable_fetch(
+            self._ok(self._fable_headers()), last_usage=usage
+        )
+        assert asked == [oauth.USAGE_PROBE_MODEL]
+
+    @pytest.mark.parametrize("failure", [
+        pytest.param(
+            urllib.error.HTTPError(oauth.USAGE_PROBE_URL, 404, "nf", hdrs=None, fp=None),
+            id="no-access-to-model",
+        ),
+        pytest.param(urllib.error.URLError("down"), id="network"),
+    ])
+    def test_a_failed_fable_probe_keeps_the_main_reading(self, failure):
+        outcome, _ = self._fable_fetch(failure)
+        assert outcome.error is None
+        assert outcome.usage["seven_day"]["pct"] == 60.0
+        assert "scoped" not in outcome.usage
+
+    def test_active_account_probes_too(self):
+        fake, _ = self._route(self._endpoint_error(), self._ok(_UNIFIED_HEADERS))
+        outcome = self._fetch(fake, is_active=True)
+        assert outcome.usage["seven_day"]["pct"] == 60.0
+
+    @pytest.mark.parametrize("is_active", [False, True])
+    def test_disabled_sends_no_request(self, is_active):
+        fake, calls = self._route(self._endpoint_error(), self._ok(_UNIFIED_HEADERS))
+        outcome = self._fetch(fake, header_probe=False, is_active=is_active)
+        assert outcome.usage is None
+        assert outcome.error == "setup-token"
+        assert calls == []
+
+    def test_exhausted_account_reads_headers_off_the_429(self):
+        values = dict(_UNIFIED_HEADERS)
+        values["anthropic-ratelimit-unified-status"] = "rejected"
+        values["anthropic-ratelimit-unified-5h-utilization"] = "1.0"
+        fake, _ = self._route(self._endpoint_error(), self._probe_429(values))
+        outcome = self._fetch(fake)
+        assert outcome.error is None
+        assert outcome.usage["five_hour"]["pct"] == 100.0
+        assert oauth.account_headroom(outcome.usage) == 0.0
+
+    def test_rejected_probe_below_100_is_still_at_its_limit(self, caplog):
+        """A 429 whose 5h/7d numbers look healthy (another limit binds) keeps
+        the rejection and its Retry-After: never a healthy switch target."""
+        import logging
+        values = dict(_UNIFIED_HEADERS)  # 5h 34%, 7d 60%
+        values["anthropic-ratelimit-unified-status"] = "rejected"
+        values["Retry-After"] = "600"
+        fake, _ = self._route(self._endpoint_error(), self._probe_429(values))
+        before = datetime.now(timezone.utc).timestamp()
+        with caplog.at_level(logging.WARNING, logger="ccswap"):
+            outcome = self._fetch(fake)
+        usage = outcome.usage
+        # Shown as measured...
+        assert usage["five_hour"]["pct"] == 34.0
+        assert usage["seven_day"]["pct"] == 60.0
+        # ...but decided on as at its limit until Retry-After passes.
+        assert usage["rejected"]["retry_after_s"] == 600.0
+        until = datetime.fromisoformat(usage["rejected"]["resets_at"]).timestamp()
+        assert before + 600 <= until <= before + 660
+        assert oauth.account_headroom(usage) == 0.0
+        assert ("rejected", 100.0, usage["rejected"]["resets_at"]) in (
+            oauth.relevant_windows(usage)
+        )
+        line = next(r.getMessage() for r in caplog.records)
+        assert "rejected" in line and "account 3" in line
+        assert "a@b.c" not in line and self.TOKEN not in line
+
+    @pytest.mark.parametrize("values", [
+        {"Retry-After": "30"},
+        # Unified headers but no rejected status: still not a quota refusal.
+        {**_UNIFIED_HEADERS, "Retry-After": "30"},
+    ])
+    def test_bare_429_stays_an_http_429_failure(self, values):
+        """Only ``unified-status: rejected`` proves the quota refuses; a bare
+        429 is a failure with its Retry-After, never zero headroom."""
+        fake, _ = self._route(self._endpoint_error(), self._probe_429(values))
+        outcome = self._fetch(fake)
+        assert outcome.usage is None
+        assert outcome.error == "http-429"
+        assert outcome.retry_after_s == 30.0
+
+    def test_revoked_token_surfaces_the_probe_401(self):
+        revoked = urllib.error.HTTPError(
+            oauth.USAGE_PROBE_URL, 401, "Unauthorized", hdrs=_headers({}), fp=None,
+        )
+        fake, _ = self._route(self._endpoint_error(), revoked)
+        outcome = self._fetch(fake)
+        assert outcome.error == "http-401"
+
+    def test_response_without_headers_is_bad_response(self):
+        fake, _ = self._route(self._endpoint_error(), self._ok({}))
+        outcome = self._fetch(fake)
+        assert outcome.usage is None
+        assert outcome.error == "bad-response"
+
+    def test_probe_network_error_is_classified(self):
+        fake, _ = self._route(
+            self._endpoint_error(), urllib.error.URLError(TimeoutError())
+        )
+        assert self._fetch(fake).error == "timeout"
+
+    def test_login_credentials_never_probe(self):
+        """A normal login's 429 is the endpoint budget: back off, don't
+        spend the account's quota."""
+        from datetime import timedelta
+        future_ms = int(
+            (datetime.now(timezone.utc) + timedelta(hours=1)).timestamp() * 1000
+        )
+        creds = json.dumps({"claudeAiOauth": {
+            "accessToken": "a", "refreshToken": "r", "expiresAt": future_ms,
+            "scopes": ["user:inference", "user:profile"],
+        }})
+        fake, calls = self._route(self._endpoint_error(), self._ok(_UNIFIED_HEADERS))
+        outcome = self._fetch(fake, creds=creds)
+        assert outcome.error == "http-429"
+        assert [c.full_url for c in calls] == [self.USAGE_URL]
+
+
+class TestHeaderReadingDecisions:
+    """A header-probe reading gates decisions only when it carries every
+    window the decision needs; partial readings read as unknown."""
+
+    H = oauth.USAGE_SOURCE_HEADERS
+
+    def test_partial_reading_is_unknown_not_95_headroom(self):
+        # 5h at 5% with no 7d header must not become 95% headroom.
+        usage = {"five_hour": {"pct": 5.0}, "source": self.H}
+        assert oauth.relevant_windows(usage) == []
+        assert oauth.account_headroom(usage) is None
+
+    def test_weekly_only_reading_decides(self):
+        # An Ultra account has no 5h window, and its probe carries no 5h header.
+        usage = {"seven_day": {"pct": 88.0}, "source": self.H}
+        assert oauth.relevant_windows(usage) == [("7d", 88.0, None)]
+        assert oauth.account_headroom(usage) == 12.0
+        assert oauth.account_headroom(usage, ("Fable",)) is None
+        assert oauth.account_headroom(usage, ("all",)) is None
+        with_fable = {
+            "seven_day": {"pct": 10.0},
+            "scoped": [{"name": "Fable", "pct": 70.0}],
+            "source": self.H,
+        }
+        assert oauth.account_headroom(with_fable, ("Fable",)) == 30.0
+
+    def test_endpoint_reading_is_unchanged(self):
+        # The endpoint's own partial answers keep today's meaning.
+        assert oauth.account_headroom({"five_hour": {"pct": 5.0}}) == 95.0
+
+    def test_complete_reading_decides(self):
+        usage = {
+            "five_hour": {"pct": 5.0}, "seven_day": {"pct": 60.0}, "source": self.H,
+        }
+        assert oauth.account_headroom(usage) == 40.0
+
+    def test_fable_switching_needs_the_fable_window(self):
+        base = {
+            "five_hour": {"pct": 5.0}, "seven_day": {"pct": 10.0}, "source": self.H,
+        }
+        assert oauth.account_headroom(base, ("Fable",)) is None
+        with_fable = {**base, "scoped": [{"name": "Fable", "pct": 70.0}]}
+        assert oauth.account_headroom(with_fable, ("fable",)) == 30.0
+        # Only Fable's bucket is in the headers: other models and "all" stay
+        # unknown rather than passing on the account-wide windows alone.
+        assert oauth.account_headroom(with_fable, ("Fable", "Opus")) is None
+        assert oauth.account_headroom(with_fable, ("all",)) is None
+        # Account-wide switching is unaffected by the per-model window.
+        assert oauth.account_headroom(with_fable) == 90.0
+
+    def test_rejection_binds_even_on_a_partial_reading(self):
+        from ccswap import poll_policy
+        resets_at = "2030-01-01T00:00:00+00:00"
+        usage = {
+            "five_hour": {"pct": 5.0},
+            "rejected": {"retry_after_s": 60.0, "resets_at": resets_at},
+            "source": self.H,
+        }
+        assert oauth.relevant_windows(usage) == [("rejected", 100.0, resets_at)]
+        assert oauth.account_headroom(usage, ("Fable",)) == 0.0
+        # Reset scheduling waits for the refusal to end.
+        assert poll_policy.limiting_reset_ts(usage) == datetime.fromisoformat(
+            resets_at
+        ).timestamp()
 
 
 class TestInvalidGrantPropagation:
@@ -1111,9 +2195,9 @@ class TestInvalidGrantPropagation:
 
     def test_proactive_refresh_invalid_grant_short_circuits(self):
         """Expired token + dead refresh: report invalid_grant without hitting usage."""
-        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+        with patch("ccswap.oauth.try_refresh_oauth_credentials",
                    return_value=oauth.RefreshOutcome(None, "invalid_grant")), \
-             patch("claude_swap.oauth.request_usage_data") as usage:
+             patch("ccswap.oauth.request_usage_data") as usage:
             outcome = oauth.try_fetch_usage_for_account(
                 "1", "a@b.c", self._expired_credentials(), is_active=False,
             )
@@ -1126,8 +2210,8 @@ class TestInvalidGrantPropagation:
             "https://api.anthropic.com/api/oauth/usage", 401, "Unauthorized",
             hdrs=None, fp=None,
         )
-        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err), \
-             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=err), \
+             patch("ccswap.oauth.try_refresh_oauth_credentials",
                    return_value=oauth.RefreshOutcome(None, "invalid_grant")):
             outcome = oauth.try_fetch_usage_for_account(
                 "1", "a@b.c", self._valid_credentials(), is_active=False,
@@ -1140,8 +2224,8 @@ class TestInvalidGrantPropagation:
             "https://api.anthropic.com/api/oauth/usage", 401, "Unauthorized",
             hdrs=None, fp=None,
         )
-        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err), \
-             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=err), \
+             patch("ccswap.oauth.try_refresh_oauth_credentials",
                    return_value=oauth.RefreshOutcome(None, "transient")):
             outcome = oauth.try_fetch_usage_for_account(
                 "1", "a@b.c", self._valid_credentials(), is_active=False,
@@ -1217,7 +2301,7 @@ class TestTokenAccountParsing:
         mock_response.__enter__ = lambda s: s
         mock_response.__exit__ = MagicMock(return_value=False)
         with patch(
-            "claude_swap.oauth.urllib.request.urlopen", return_value=mock_response
+            "ccswap.oauth.urllib.request.urlopen", return_value=mock_response
         ):
             return oauth.try_refresh_oauth_credentials(self._make_credentials())
 
@@ -1314,7 +2398,7 @@ class TestFetchOauthProfile:
                 "organization": {"uuid": "org-uuid"},
             })
 
-        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
             result = oauth.fetch_oauth_profile("sk-live")
         assert result == {
             "uuid": "acc-uuid", "email": "a@b.c", "organizationUuid": "org-uuid",
@@ -1333,20 +2417,20 @@ class TestFetchOauthProfile:
                 "account": {"uuid": "acc-uuid", "email": "a@b.c"},
             })
 
-        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
             oauth.fetch_oauth_profile("sk-live")
         assert seen["timeout"] == 5
 
     def test_network_failure_is_unresolvable_not_error(self):
         with patch(
-            "claude_swap.oauth.urllib.request.urlopen",
+            "ccswap.oauth.urllib.request.urlopen",
             side_effect=urllib.error.URLError("down"),
         ):
             assert oauth.fetch_oauth_profile("sk-live") is None
 
     def test_missing_account_object_is_unresolvable(self):
         with patch(
-            "claude_swap.oauth.urllib.request.urlopen",
+            "ccswap.oauth.urllib.request.urlopen",
             return_value=self._profile_response({"unexpected": True}),
         ):
             assert oauth.fetch_oauth_profile("sk-live") is None
@@ -1358,7 +2442,7 @@ class TestFetchOauthProfile:
 
     def test_missing_uuid_is_unresolvable(self):
         with patch(
-            "claude_swap.oauth.urllib.request.urlopen",
+            "ccswap.oauth.urllib.request.urlopen",
             return_value=self._profile_response({
                 "account": {"email": "a@b.c"},
                 "organization": {"uuid": "org-uuid"},
@@ -1368,7 +2452,7 @@ class TestFetchOauthProfile:
 
     def test_non_string_uuid_is_unresolvable(self):
         with patch(
-            "claude_swap.oauth.urllib.request.urlopen",
+            "ccswap.oauth.urllib.request.urlopen",
             return_value=self._profile_response({
                 "account": {"uuid": 12345, "email": "a@b.c"},
             }),
@@ -1377,7 +2461,7 @@ class TestFetchOauthProfile:
 
     def test_blank_uuid_is_unresolvable(self):
         with patch(
-            "claude_swap.oauth.urllib.request.urlopen",
+            "ccswap.oauth.urllib.request.urlopen",
             return_value=self._profile_response({
                 "account": {"uuid": "   ", "email": "a@b.c"},
             }),
@@ -1390,13 +2474,13 @@ class TestFetchOauthProfile:
         mock_response.__enter__ = lambda s: s
         mock_response.__exit__ = MagicMock(return_value=False)
         with patch(
-            "claude_swap.oauth.urllib.request.urlopen", return_value=mock_response,
+            "ccswap.oauth.urllib.request.urlopen", return_value=mock_response,
         ):
             assert oauth.fetch_oauth_profile("sk-live") is None
 
     def test_uuid_whitespace_normalized_at_boundary(self):
         with patch(
-            "claude_swap.oauth.urllib.request.urlopen",
+            "ccswap.oauth.urllib.request.urlopen",
             return_value=self._profile_response({
                 "account": {"uuid": "  acc-uuid  ", "email": "a@b.c"},
             }),
@@ -1407,7 +2491,7 @@ class TestFetchOauthProfile:
     def test_valid_uuid_with_missing_email_still_resolves(self):
         """email/organization are optional; uuid is the identity."""
         with patch(
-            "claude_swap.oauth.urllib.request.urlopen",
+            "ccswap.oauth.urllib.request.urlopen",
             return_value=self._profile_response({
                 "account": {"uuid": "acc-uuid"},
             }),
@@ -1417,7 +2501,7 @@ class TestFetchOauthProfile:
 
     def test_non_string_optional_fields_are_dropped_not_fatal(self):
         with patch(
-            "claude_swap.oauth.urllib.request.urlopen",
+            "ccswap.oauth.urllib.request.urlopen",
             return_value=self._profile_response({
                 "account": {"uuid": "acc-uuid", "email": {"weird": True}},
                 "organization": {"uuid": 99},
@@ -1437,8 +2521,8 @@ class TestFetchOauthProfile:
             "Unauthorized", {}, None,
         )
         with patch(
-            "claude_swap.oauth.urllib.request.urlopen", side_effect=err,
-        ), caplog.at_level(logging.WARNING, logger="claude-swap"):
+            "ccswap.oauth.urllib.request.urlopen", side_effect=err,
+        ), caplog.at_level(logging.WARNING, logger="ccswap"):
             assert oauth.fetch_oauth_profile("sk-live") is None
         assert any(
             "401" in r.message and "pre-fix" in r.message
@@ -1464,7 +2548,7 @@ class TestInvalidGrantTaxonomy:
             )
 
         monkeypatch.setattr(
-            "claude_swap.oauth.urllib.request.urlopen", raise_http
+            "ccswap.oauth.urllib.request.urlopen", raise_http
         )
         return oauth.try_refresh_oauth_credentials(creds)
 
@@ -1529,7 +2613,9 @@ class TestConsumeBusyIsDeterministic:
     spending a request per pass to learn nothing.
     """
 
-    @pytest.mark.parametrize("kind", ["consume-busy", "session-unreadable"])
+    @pytest.mark.parametrize(
+        "kind", ["consume-busy", "session-unreadable", "live-login"]
+    )
     def test_a_deferred_gate_does_not_spend_a_doomed_request(self, kind):
         creds = json.dumps({
             "claudeAiOauth": {
@@ -1538,7 +2624,7 @@ class TestConsumeBusyIsDeterministic:
                 "expiresAt": 1,  # long past
             }
         })
-        with patch("claude_swap.oauth.request_usage_data") as usage:
+        with patch("ccswap.oauth.request_usage_data") as usage:
             out = oauth.try_fetch_usage_for_account(
                 "1", "a@example.com", creds, is_active=False,
                 refresh_via=lambda *_: oauth.RefreshOutcome(None, kind),
@@ -1554,7 +2640,7 @@ class TestConsumeBusyIsDeterministic:
         remedy for each" — a kind with no note renders the bare identifier,
         which is strictly worse than the generic string it displaced.
         """
-        from claude_swap.switcher import ERROR_NOTES
+        from ccswap.switcher import ERROR_NOTES
 
         missing = [
             k for k in oauth._DETERMINISTIC_REFRESH_ERRORS if k not in ERROR_NOTES
@@ -1576,6 +2662,8 @@ class TestLoginExpiresAtIso:
         json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": "soon"}}),
         json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": True}}),
         json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": 0}}),
+        json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": float("nan")}}),
+        json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": float("inf")}}),
         json.dumps({"other": {}}),
     ])
     def test_anything_but_a_positive_epoch_is_unknown(self, creds):

@@ -2,33 +2,50 @@
 
 ## Configuration
 
-Tool preferences live in `settings.json` in the backup root; `ccswap config` reads and edits it with validation, so you never have to find the file or guess valid ranges.
+Tool preferences live in `settings.json` in the backup root; `ccswap config` reads and edits it with validation, so you never have to find the file or guess valid ranges. To keep a `settings.json` under version control untouched, create an untracked `settings.local.json` beside it: it overrides `settings.json`, and edits are then written to it alone.
 
 ```bash
 ccswap config                              # list effective settings ("(default)" = not set)
 ccswap config get autoswitch.threshold
 ccswap config set autoswitch.threshold 80  # validated: rejects out-of-range values loudly
-ccswap config set ui.language de            # en/de/el; restart the dashboard
 ccswap config set ui.view codex             # combined (default), claude, or codex
 ccswap config set ui.mask on                # hide emails and org names in the TUI, mod and statusline
 ccswap config set ui.starPrompt off          # stop asking for a GitHub star after a switch
+ccswap config set ui.orgTag on              # [org] tag on every account; auto (default) only where emails repeat; off
 ccswap config set credentials.backend file  # macOS headless/SSH: never use the Keychain
 ccswap config set updates.check off         # stop the daily PyPI check for a newer release
 ccswap config set codex.restartDesktop true # quit and reopen an idle Codex desktop on Codex switches (macOS)
 ccswap config set codex.resumeAfterRestart true # then continue threads the usage limit stopped
+ccswap config set telemetry.enabled on      # opt in to anonymous usage stats (off by default; see privacy.md)
 ccswap config set run.shareHistory on       # make --share-history the default for ccswap run
+ccswap config set run.autoPick on           # bare ccswap run in an unmapped directory picks the least busy account
 ccswap config set autoswitch.model Fable   # per-model switching (see "auto"); Fable,Opus for several
 ccswap config set autoswitch.threshold5h 85 # 5h gate; unset inherits autoswitch.threshold
 ccswap config set autoswitch.threshold7d 70 # weekly gate, independent of the 5h one
 ccswap config set autoswitch.modelThresholds Fable=40  # Fable gate; Fable=40,Opus=60 for several
 ccswap config set autoswitch.weeklyThreshold 97  # 7d/model gate when threshold7d/modelThresholds are unset
+ccswap config set autoswitch.homeAccount you@work.com  # auto-switch returns here once it recovers (number or email)
 ccswap config set autoswitch.windows 5h    # switch on the session window only; 7d for weekly-only, both to reset
 ccswap config set autoswitch.warmupFiveHour true  # opt-in Claude warming; uses quota
+ccswap config set autoswitch.codexWarmup true  # opt-in Codex warming in ccswap codex auto; uses quota
+ccswap config set autoswitch.refreshAheadMinutes 30  # opt-in: refresh the active Claude login 30 min before expiry (10 to 240)
+ccswap config set autoswitch.antigravity true  # opt-in: ccswap auto also switches the Antigravity login
+ccswap config set autoswitch.antigravityWarmup true  # opt-in Antigravity Gemini 5h warming; uses quota
+ccswap config set usage.wasteWarning true   # opt-in: warn before a weekly window resets with quota unused
+ccswap config set usage.wasteWarningHours 6 # warn within this many hours of the reset (1 to 168)
+ccswap config set usage.wasteWarningPct 40  # and only when at least this pct is unused (1 to 100)
+ccswap config set usage.headerProbe true    # opt-in: setup-token usage via a 1-token request (see add-token)
+ccswap config set usage.fableProbe true     # opt-in: also their Fable weekly limit, via a 1-token Fable request
+ccswap config set usage.requestLog true    # opt-in: log one line per usage request (slot, token tag, request id, cf-ray)
+ccswap config set history.enabled off      # stop recording usage history (on by default; see commands.md)
+ccswap config set history.retentionDays 400  # delete monthly history files older than this (1 to 3650)
+ccswap config set notify.command 'notify-send "$CCSWAP_TITLE" "$CCSWAP_MESSAGE"'  # run on auto-switch events (see auto-switching.md)
+ccswap config set notify.events switch,error  # which events run it; default switch,account-quarantined,all-exhausted,error
 ccswap config unset autoswitch.threshold   # back to the default
-ccswap config path                         # where settings.json lives
+ccswap config path                         # the file `set` writes
 ```
 
-`ccswap config --help` lists every key with its valid range and default. Hand-editing the file still works — `ccswap config` is just a safer front door. `list` and `get` take `--json` for scripting.
+`ccswap config --help` lists every key with its valid range and default. Hand-editing the file still works — `ccswap config` is just a safer front door, and it points out any key in the file that nothing reads (a typo, say); `ccswap auto` logs the same keys when it starts. `list` and `get` take `--json` for scripting.
 
 ## Backup and migration
 

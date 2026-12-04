@@ -15,6 +15,7 @@
   slot's older snapshot
 - Account credentials stored securely using platform-appropriate methods
 - Switches (manual and automatic) hold Claude Code's own credential locks while writing, so a swap never interleaves with a token refresh
+- Auto-switch can refresh the active Claude login before Claude Code's own refresh window, so many parallel sessions don't all refresh at once (opt-in, `autoswitch.refreshAheadMinutes`, see [auto-switching](auto-switching.md#optional-refresh-ahead-of-expiry))
 - Auto-switch freshens a target's token before activating it, and quarantines accounts whose refresh token has died (recover by re-adding it with `ccswap add --slot N`, or by replacing its stored credentials from a known-good export — a plain `ccswap import backup.cswap` replaces dead-token slots automatically)
 - Usage numbers refresh every few minutes — faster for an account being used or close to switching, slower for idle ones — keeping ccswap comfortably inside Anthropic's rate limits however many dashboards you keep open on a machine. An age note like `· 6m ago` just means the next scheduled check hasn't come yet, not that something is stuck.
 - Codex usage checks refresh inactive saved logins when possible; running Codex sessions must be restarted after a Codex account switch
@@ -27,9 +28,15 @@
 | macOS | macOS Keychain (or explicit file backend) | `~/.claude-swap-backup/` |
 | Linux / WSL | File-based (inside the backup directory, under `credentials/`) | `${XDG_DATA_HOME:-~/.local/share}/claude-swap/` |
 
-Session-mode profiles (`ccswap run`) live under the backup directory in `sessions/`. Tool preferences (`settings.json`) and auto-switch state (`autoswitch_state.json` — cooldown and quarantined accounts; delete it to reset) live in the backup directory root.
+Session-mode profiles (`ccswap run`) live under the backup directory in `sessions/`. Tool preferences (`settings.json`) and auto-switch state (`autoswitch_state.json` — cooldown and quarantined accounts; delete it to reset) live in the backup directory root. The time of the last completed account switch is also kept in the roster (`sequence.json`, key `lastSwitchAt`), so the cooldown after a switch still applies when `autoswitch_state.json` is deleted. `ahead-unwritten.json` exists only while a refresh-ahead login reached the account's backup but not the live login; it holds fingerprints, not tokens, and tells every ccswap process not to save the old login over the new one.
+
+Codex saves sanitized quota snapshots in `codex/usage-N.json` beside its account roster. These contain the slot and public labels, last successful fetch time, quota windows, credits, allowance, banked resets and the last error class/attempt time. File-only consumers can read them without credentials; failed attempts preserve the last good measurement. See [Codex usage snapshots](codex.md#usage-snapshots-on-disk) for the schema and freshness rules.
+
+Usage history rows live in `history/usage-YYYY-MM.jsonl` (Claude, in the backup directory root), `codex/history/` and `agy/history/`: one JSON line per changed reading, owner-only, no emails or tokens. See [Usage history](commands.md#usage-history).
 
 On Linux/WSL, set `XDG_DATA_HOME` to override the default location.
+
+The log file, `claude-swap.log`, is in the backup directory too. Add `--debug` to a command (`ccswap list --debug`) to record debug detail and print it to the terminal.
 
 ## macOS over SSH / headless
 

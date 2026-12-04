@@ -18,6 +18,7 @@ accidentally swap their default keychain by running pytest.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -26,20 +27,20 @@ from unittest.mock import call, patch
 
 import pytest
 
-from claude_swap import macos_keychain
-from claude_swap.exceptions import SwitchError
-from claude_swap.models import Platform
-from claude_swap.json_output import (
+from ccswap import macos_keychain
+from ccswap.exceptions import SwitchError
+from ccswap.models import Platform
+from ccswap.json_output import (
     USAGE_KEYCHAIN_UNAVAILABLE,
     USAGE_NO_CREDENTIALS,
 )
-from claude_swap.credentials import ActiveCredentials
-from claude_swap.usage_store import FetchRecord
-from claude_swap.switcher import ClaudeAccountSwitcher
+from ccswap.credentials import ActiveCredentials
+from ccswap.usage_store import FetchRecord
+from ccswap.switcher import ClaudeAccountSwitcher
 
 
 # ---------------------------------------------------------------------------
-# Mocked keyring tests — backup-credentials path. Run everywhere.
+# Mocked Keychain tests — backup-credentials path. Run everywhere.
 # ---------------------------------------------------------------------------
 
 
@@ -64,7 +65,7 @@ class TestBackupCredentialsSecurity:
     def test_read_account_credentials_uses_security_service(
         self, macos_switcher: ClaudeAccountSwitcher
     ):
-        with patch("claude_swap.credentials.macos_keychain") as mock_kc:
+        with patch("ccswap.credentials.macos_keychain") as mock_kc:
             mock_kc.get_password.return_value = "fake-token"
 
             result = macos_switcher._read_account_credentials("1", "user@example.com")
@@ -77,7 +78,7 @@ class TestBackupCredentialsSecurity:
     def test_write_account_credentials_uses_security_service(
         self, macos_switcher: ClaudeAccountSwitcher
     ):
-        with patch("claude_swap.credentials.macos_keychain") as mock_kc:
+        with patch("ccswap.credentials.macos_keychain") as mock_kc:
             # No existing backup → the .prev retention step has nothing to
             # keep and the write stays a single Keychain call.
             mock_kc.get_password.return_value = None
@@ -94,7 +95,7 @@ class TestBackupCredentialsSecurity:
     ):
         """Retention must not weaken storage posture: on a Keychain-backed
         Mac the previous generation goes to the Keychain, never a file."""
-        with patch("claude_swap.credentials.macos_keychain") as mock_kc:
+        with patch("ccswap.credentials.macos_keychain") as mock_kc:
             mock_kc.get_password.return_value = "old-generation"
             macos_switcher._write_account_credentials(
                 "2", "alice@example.com", "secret-token"
@@ -114,7 +115,7 @@ class TestBackupCredentialsSecurity:
     def test_delete_account_credentials_uses_security_service(
         self, macos_switcher: ClaudeAccountSwitcher
     ):
-        with patch("claude_swap.credentials.macos_keychain") as mock_kc:
+        with patch("ccswap.credentials.macos_keychain") as mock_kc:
             macos_switcher._delete_account_credentials("3", "bob@example.com")
 
             mock_kc.delete_password.assert_has_calls([
@@ -339,7 +340,7 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
         ``invalid_grant``, and quarantines a slot whose live refresh token is
         sitting unread in the Keychain.
         """
-        from claude_swap import macos_keychain as _kc
+        from ccswap import macos_keychain as _kc
 
         store = macos_switcher._store
         store._keychain_usable_cache = True
@@ -385,7 +386,7 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
         residual survives and Claude Code reads Keychain-first — our file is
         the superseded generation, POSTed with the guard disarmed.
         """
-        from claude_swap import macos_keychain as _kc
+        from ccswap import macos_keychain as _kc
 
         store = macos_switcher._store
         store._keychain_usable_cache = True
@@ -428,11 +429,9 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
         Code rotates keychain-only. Capturing it files a spent refresh token
         against the slot and `add_account` then clears the dead-token strike.
         """
-        import json
-
-        from claude_swap import macos_keychain as _kc
-        from claude_swap.exceptions import CredentialReadError
-        from claude_swap.paths import get_credentials_path
+        from ccswap import macos_keychain as _kc
+        from ccswap.exceptions import CredentialReadError
+        from ccswap.paths import get_credentials_path
 
         store = macos_switcher._store
         store._keychain_usable_cache = True
@@ -452,7 +451,55 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
 
         with pytest.raises(CredentialReadError) as exc:
             macos_switcher._read_capture_credentials()
-        assert "superseded generation" in str(exc.value), exc.value
+        # "possibly": with no GUI Claude Code writes the plaintext file itself,
+        # so the fallback may be the current generation, not a spent one.
+        assert "possibly superseded generation" in str(exc.value), exc.value
+
+    def test_a_managed_api_key_is_not_refused_by_the_degraded_guard(
+        self, macos_switcher, monkeypatch
+    ):
+        """The guard owns OAuth generations, and an API key has none.
+
+        Its sibling above drives the one arm the suite covered: a locked
+        Keychain with a readable plaintext OAuth blob. Three more arms reach
+        the same raise, and this is the one where the refusal is not merely
+        vacuous but points AWAY from the fix — `--add-token` is the door, and
+        `_reject_live_api_key_capture` names it correctly a few lines on. On a
+        session with no GUI the Keychain never becomes readable in-process,
+        so refusing here means that message is never printed at all.
+
+        Mutation: dropping the `looks_like_api_key` term makes the read raise
+        `CredentialReadError` instead of returning the key.
+        """
+        from ccswap import macos_keychain as _kc
+        from ccswap.paths import get_credentials_path, get_global_config_path
+
+        store = macos_switcher._store
+        store._keychain_usable_cache = True
+        monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+
+        def locked(*_a, **_kw):
+            raise _kc.KeychainError("locked")
+
+        for fn in ("get_password", "set_password", "delete_password"):
+            monkeypatch.setattr(_kc, fn, locked)
+
+        # No OAuth blob anywhere, and a managed key in the config: the arm
+        # where the active credential IS the API key.
+        cred = get_credentials_path()
+        cred.parent.mkdir(parents=True, exist_ok=True)
+        if cred.exists():
+            cred.unlink()
+        cfg = get_global_config_path()
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(json.dumps({"primaryApiKey": "sk-ant-api03-EXAMPLE"}))
+
+        active = macos_switcher._read_active_credentials()
+        assert active.degraded and active.value == "sk-ant-api03-EXAMPLE", (
+            "premise: this arm did not produce a degraded read of the managed "
+            f"key, so it is not the arm under test: {active!r}"
+        )
+        assert macos_switcher._read_capture_credentials() == active.value
 
     def test_a_real_keychain_failure_still_reports_unreadable(
         self, macos_switcher, monkeypatch
@@ -469,7 +516,7 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
         The read is now the witness, so the failure has to be real for the
         verdict to be real — which is the guarantee the name claims.
         """
-        from claude_swap import macos_keychain as _kc
+        from ccswap import macos_keychain as _kc
 
         store = macos_switcher._store
 
@@ -511,14 +558,14 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
         reaches the line that sets the flag — so whatever the last real read
         left behind would be reported as if it were this read's answer.
         """
-        from claude_swap import macos_keychain as _kc
+        from ccswap import macos_keychain as _kc
 
         store = macos_switcher._store
         real_get = _kc.get_password
         # Backup reads honour the failure cooldown (#496). This test is about
         # the per-read verdict, not the backoff: let the deadline lapse at once.
         monkeypatch.setattr(
-            "claude_swap.credentials.KEYCHAIN_RECHECK_COOLDOWN_S", 0.0
+            "ccswap.credentials.KEYCHAIN_RECHECK_COOLDOWN_S", 0.0
         )
 
         def locked(*_a, **_kw):
@@ -556,7 +603,7 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
         """
         import time
 
-        from claude_swap import macos_keychain as _kc
+        from ccswap import macos_keychain as _kc
 
         store = macos_switcher._store
         store._keychain_usable_cache = True
@@ -615,7 +662,7 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
         """
         import time
 
-        from claude_swap import macos_keychain as _kc
+        from ccswap import macos_keychain as _kc
 
         store = macos_switcher._store
         store._keychain_usable_cache = True
@@ -670,7 +717,7 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
         wrong about WHAT it observes. "The Keychain answers" and "this active
         read succeeded" are different facts, and `degraded` needs the second.
         """
-        from claude_swap import macos_keychain as _kc
+        from ccswap import macos_keychain as _kc
 
         store = macos_switcher._store
         store._keychain_usable_cache = True
@@ -718,7 +765,7 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
         """
         import time
 
-        from claude_swap import macos_keychain as _kc
+        from ccswap import macos_keychain as _kc
 
         store = macos_switcher._store
         healthy = _kc.get_password
@@ -782,7 +829,7 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
 
         seen: dict = {}
 
-        def spy(info, rejected_fp=None):
+        def spy(info, rejected_fp=None, last_usage=None):
             seen["degraded"] = s._active_verdict().degraded
             return FetchRecord(error="timeout")
 
@@ -878,7 +925,7 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
         import threading
         import time
 
-        from claude_swap import macos_keychain as _kc
+        from ccswap import macos_keychain as _kc
 
         store = macos_switcher._store
         store._keychain_usable_cache = True
@@ -886,7 +933,7 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
         # first denied read would stop every later read from spawning at all
         # and the race under test would never run.
         monkeypatch.setattr(
-            "claude_swap.credentials.KEYCHAIN_RECHECK_COOLDOWN_S", 0.0
+            "ccswap.credentials.KEYCHAIN_RECHECK_COOLDOWN_S", 0.0
         )
 
         def get_password(service, account):
@@ -954,7 +1001,7 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
         never refreshed and `_resync_rotated_backup` never runs — the exact
         list `5928119` was written to prevent, one flag over.
         """
-        from claude_swap import macos_keychain as _kc
+        from ccswap import macos_keychain as _kc
 
         store = macos_switcher._store
         store._keychain_usable_cache = True
@@ -1009,7 +1056,7 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
         """
         import time
 
-        from claude_swap import macos_keychain as _kc
+        from ccswap import macos_keychain as _kc
 
         store = macos_switcher._store
         store._keychain_usable_cache = True
@@ -1055,7 +1102,7 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
         unrelated slot happened to be read first. The pin records the delete's
         own outcome, which no other item's success can speak for.
         """
-        from claude_swap import macos_keychain as _kc
+        from ccswap import macos_keychain as _kc
 
         store = macos_switcher._store
         store._keychain_usable_cache = True
@@ -1110,7 +1157,7 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
         `_read_account_credentials_ex` already returns the per-read verdict;
         the sentinel just was not asking it.
         """
-        from claude_swap import macos_keychain as _kc
+        from ccswap import macos_keychain as _kc
 
         s = macos_switcher
         store = s._store
@@ -1143,7 +1190,7 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
         deferring long after the Keychain answered again.
         """
         import time
-        from claude_swap import macos_keychain as _kc
+        from ccswap import macos_keychain as _kc
 
         store = macos_switcher._store
         with pytest.raises(_kc.KeychainError):
@@ -1211,3 +1258,309 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
         with pytest.raises(SwitchError) as exc:
             s._perform_switch("2", emit_output=False, force_activate=True)
         assert "has no stored credentials" in str(exc.value), exc.value
+
+
+class TestPinnedFileModeEndsWhenTheFileIsGone:
+    """A pinned file mode is a claim about a file. No file, no claim.
+
+    `_pin_file_mode` is sticky for one reason: the fallback write put the
+    credential in ``.credentials.json`` and a residual Keychain item might
+    shadow it, so the process must keep reading the file it wrote. That holds
+    only while the file exists.
+
+    Field case (menu bar, macOS, three accounts): one ``security
+    add-generic-password`` timed out under load during an auto-switch. The
+    write fell back and pinned. Hours later Claude Code rotated the token,
+    stored it in the Keychain and removed the plaintext file. The menu bar
+    process — alive for days — kept reading a file that was not there:
+
+        active read         ""   ("no credentials", every pass)
+        auto-switch         failover fires, switch raises "Current account
+                            credential is empty", every tick, for two days
+        menu "Switch to"    same refusal
+        a fresh `cswap`     works at once (new process, no pin)
+
+    The active account went from 50% to 100% of its weekly limit unobserved.
+    """
+
+    def _pin_through_a_failed_write(self, store, monkeypatch, *, delete_ok: bool):
+        from ccswap import macos_keychain as _kc
+
+        def timed_out(*_a, **_kw):
+            raise _kc.KeychainError("security add-generic-password timed out")
+
+        monkeypatch.setattr(_kc, "set_password", timed_out)
+        monkeypatch.setattr(
+            _kc, "delete_password", (lambda *_a, **_kw: None) if delete_ok else timed_out
+        )
+        store._keychain_usable_cache = True
+        store._write_oauth_credentials("written-by-the-fallback")
+        assert store._use_keychain() is False, "premise: the write pinned file mode"
+
+    @pytest.mark.parametrize("delete_ok", [True, False])
+    def test_the_keychain_is_read_again_once_our_file_is_gone(
+        self, macos_switcher, monkeypatch, delete_ok
+    ):
+        from ccswap import macos_keychain as _kc
+        from ccswap.paths import get_credentials_path
+
+        store = macos_switcher._store
+        self._pin_through_a_failed_write(store, monkeypatch, delete_ok=delete_ok)
+        assert store._read_active_credentials().value == "written-by-the-fallback"
+
+        # Claude Code rotates: Keychain gets the successor, the file goes.
+        get_credentials_path().unlink()
+        monkeypatch.setattr(_kc, "get_password", lambda *_a, **_kw: "rotated-by-claude")
+
+        active = store._read_active_credentials()
+        assert active.value == "rotated-by-claude", (
+            "the file the pin points at no longer exists, so the Keychain is "
+            "the only place the live credential can be — yet the process "
+            f"still refuses to look there (read {active!r})"
+        )
+        assert active.degraded is False
+        assert store._use_keychain() is True
+
+    @pytest.mark.parametrize("delete_ok", [True, False])
+    def test_the_pin_holds_while_our_file_is_there(
+        self, macos_switcher, monkeypatch, delete_ok
+    ):
+        """The reason for the pin is untouched: a residual must not shadow."""
+        from ccswap import macos_keychain as _kc
+
+        store = macos_switcher._store
+        self._pin_through_a_failed_write(store, monkeypatch, delete_ok=delete_ok)
+        monkeypatch.setattr(_kc, "get_password", lambda *_a, **_kw: "stale-residual")
+
+        assert store._read_active_credentials().value == "written-by-the-fallback"
+        assert store._use_keychain() is False
+
+    def test_a_still_unreadable_keychain_reads_as_unavailable_not_empty(
+        self, macos_switcher, monkeypatch
+    ):
+        """Lifting the pin re-asks the Keychain; it does not assume an answer."""
+        from ccswap import macos_keychain as _kc
+        from ccswap.paths import get_credentials_path
+
+        store = macos_switcher._store
+        self._pin_through_a_failed_write(store, monkeypatch, delete_ok=False)
+        get_credentials_path().unlink()
+
+        def locked(*_a, **_kw):
+            raise _kc.KeychainError("locked")
+
+        monkeypatch.setattr(_kc, "get_password", locked)
+        monkeypatch.setattr("ccswap.credentials.time.sleep", lambda *_a: None)
+
+        active = store._read_active_credentials()
+        assert active.value == ""
+        assert active.keychain_unavailable is True
+
+    def test_an_empty_file_lifts_the_pin_like_a_missing_one(
+        self, macos_switcher, monkeypatch
+    ):
+        from ccswap import macos_keychain as _kc
+        from ccswap.paths import get_credentials_path
+
+        store = macos_switcher._store
+        self._pin_through_a_failed_write(store, monkeypatch, delete_ok=True)
+        get_credentials_path().write_text("", encoding="utf-8")
+        monkeypatch.setattr(_kc, "get_password", lambda *_a, **_kw: "rotated-by-claude")
+
+        assert store._read_active_credentials().value == "rotated-by-claude"
+
+    def test_an_unstattable_file_keeps_the_pin(self, macos_switcher, monkeypatch):
+        from ccswap import macos_keychain as _kc
+
+        store = macos_switcher._store
+        self._pin_through_a_failed_write(store, monkeypatch, delete_ok=True)
+
+        def cannot_tell():
+            raise OSError("stale NFS handle")
+
+        monkeypatch.setattr("ccswap.credentials.get_credentials_path", cannot_tell)
+        monkeypatch.setattr(_kc, "get_password", lambda *_a, **_kw: "residual")
+        store._lift_pin_if_oauth_file_gone()
+        assert store._use_keychain() is False
+
+    def test_a_managed_key_repin_is_not_lifted_by_a_stale_oauth_flag(
+        self, macos_switcher, monkeypatch
+    ):
+        """Review finding: an OAuth pin, then a switch to an API-key account.
+
+        The managed-key write removes ``.credentials.json`` itself and re-pins
+        over a possibly-surviving "Claude Code" Keychain item. That pin is
+        about ``primaryApiKey``; the missing OAuth file must not lift it, or
+        the stale managed key in the Keychain is read over the fresh one.
+        """
+        from ccswap import macos_keychain as _kc
+        from ccswap.paths import get_credentials_path
+
+        store = macos_switcher._store
+        self._pin_through_a_failed_write(store, monkeypatch, delete_ok=True)
+        store._write_managed_credentials("sk-ant-api03-" + "f" * 40)
+        assert not get_credentials_path().exists(), "premise: we removed it"
+        monkeypatch.setattr(
+            _kc, "get_password", lambda *_a, **_kw: "sk-ant-api03-" + "s" * 40
+        )
+
+        store._read_active_credentials()
+        assert store._use_keychain() is False, (
+            "the managed-key pin was lifted by the OAuth pin's leftover flag"
+        )
+
+    def test_our_own_oauth_clear_does_not_lift_the_pin(
+        self, macos_switcher, monkeypatch
+    ):
+        """WE removed the file, so nothing says Claude Code moved anything."""
+        from ccswap import macos_keychain as _kc
+
+        store = macos_switcher._store
+        self._pin_through_a_failed_write(store, monkeypatch, delete_ok=False)
+        store._clear_oauth_credential()
+        monkeypatch.setattr(_kc, "get_password", lambda *_a, **_kw: "residual")
+
+        store._read_active_credentials()
+        assert store._use_keychain() is False
+
+    def test_any_later_pin_disarms_the_lift(self, macos_switcher, monkeypatch):
+        """A pin that is not the OAuth fallback's own is never liftable.
+
+        Drives `_pin_file_mode` directly after an OAuth pin, with nothing else
+        clearing the flag, so this fails if `_pin_file_mode` stops resetting it.
+        """
+        from ccswap import macos_keychain as _kc
+        from ccswap.paths import get_credentials_path
+
+        store = macos_switcher._store
+        self._pin_through_a_failed_write(store, monkeypatch, delete_ok=True)
+        store._pin_file_mode(residual_cleared=False)  # e.g. the managed-key pin
+        get_credentials_path().unlink()
+        monkeypatch.setattr(_kc, "get_password", lambda *_a, **_kw: "residual")
+
+        store._read_active_credentials()
+        assert store._use_keychain() is False
+
+
+class TestAnUnverifiedPinStaysPinned:
+    """`_pin_file_mode(residual_cleared=False)` must last the whole process.
+
+    The pin exists because a write that fell back to the plaintext file could
+    not verify-delete the old Keychain item, so a residual may still shadow it.
+    `_kc_call` re-arms `_keychain_disabled_until` on any later failure (that
+    deadline paces backup reads), and the backup paths reach `_kc_call`
+    without consulting `_use_keychain`. Once that deadline lapsed,
+    `_use_keychain` re-probed and the pin was gone. Ported from
+    realiti4/claude-swap#361, with the guard in `_use_keychain` as the
+    maintainer asked so backup-read backoff keeps working.
+    """
+
+    @staticmethod
+    def _past_the_cooldown(monkeypatch):
+        import time
+
+        from ccswap.credentials import KEYCHAIN_RECHECK_COOLDOWN_S
+
+        real_monotonic = time.monotonic
+        monkeypatch.setattr(
+            time,
+            "monotonic",
+            lambda: real_monotonic() + KEYCHAIN_RECHECK_COOLDOWN_S + 1,
+        )
+
+    def test_routing_stays_pinned_after_a_later_failure_expires(
+        self, macos_switcher, monkeypatch
+    ):
+        from ccswap import macos_keychain as _kc
+
+        store = macos_switcher._store
+        store._pin_file_mode(residual_cleared=False)
+
+        # A backup read for an idle slot fails against the still-locked
+        # Keychain and re-arms the cooldown the pin had zeroed.
+        with pytest.raises(_kc.KeychainError):
+            store._kc_call(lambda: (_ for _ in ()).throw(_kc.KeychainError("locked")))
+        assert store._keychain_disabled_until > 0.0, "premise: backoff re-armed"
+
+        self._past_the_cooldown(monkeypatch)
+        assert store._use_keychain() is False, (
+            "the re-armed cooldown lapsed and re-probed a Keychain whose "
+            "residual was never cleared"
+        )
+
+    def test_a_verified_pin_still_reprobes_after_a_later_failure(
+        self, macos_switcher, monkeypatch
+    ):
+        """A verified clear proves nothing can shadow the file: self-heal stays."""
+        from ccswap import macos_keychain as _kc
+
+        store = macos_switcher._store
+        store._pin_file_mode(residual_cleared=True)
+
+        with pytest.raises(_kc.KeychainError):
+            store._kc_call(lambda: (_ for _ in ()).throw(_kc.KeychainError("locked")))
+        assert store._keychain_disabled_until > 0.0
+
+        self._past_the_cooldown(monkeypatch)
+        assert store._use_keychain() is True
+
+    def test_repeated_backup_reads_while_locked_probe_once(
+        self, macos_switcher, monkeypatch
+    ):
+        """The deadline still paces backup reads after an unverified pin."""
+        from ccswap import macos_keychain as _kc
+
+        store = macos_switcher._store
+        store._pin_file_mode(residual_cleared=False)
+        calls = []
+
+        def locked(*_a, **_kw):
+            calls.append(1)
+            raise _kc.KeychainError("locked")
+
+        monkeypatch.setattr(_kc, "get_password", locked)
+        for _ in range(30):
+            macos_switcher._read_account_credentials("9", "idle@example.com")
+
+        assert len(calls) == 1, f"{len(calls)} Keychain calls for 30 backup reads"
+
+    def test_the_unverified_residual_is_not_served_after_the_cooldown(
+        self, macos_switcher, block_real_keychain, monkeypatch
+    ):
+        """End to end: a switch's write falls back and cannot clear the old
+        account's item; an idle slot's backup read fails and re-arms the
+        cooldown; the Keychain recovers and the cooldown lapses. The active
+        read must still be the file, not the residual."""
+        from ccswap import macos_keychain as _kc
+        from ccswap.credentials import CLAUDE_CODE_KEYCHAIN_SERVICE
+
+        store = macos_switcher._store
+        residual_key = (CLAUDE_CODE_KEYCHAIN_SERVICE, _kc.keychain_account_name())
+        block_real_keychain.data[residual_key] = "OLD-ACCOUNT-CREDENTIAL"
+
+        healthy_get = _kc.get_password
+        healthy_set = _kc.set_password
+        healthy_delete = _kc.delete_password
+
+        def locked(*_a, **_kw):
+            raise _kc.KeychainError("locked")
+
+        monkeypatch.setattr(_kc, "set_password", locked)
+        monkeypatch.setattr(_kc, "delete_password", locked)
+        store._write_oauth_credentials("NEW-ACCOUNT-CREDENTIAL")
+        monkeypatch.setattr(_kc, "set_password", healthy_set)
+        monkeypatch.setattr(_kc, "delete_password", healthy_delete)
+
+        assert store._last_active_credentials_backend == "file"
+        assert store._residual_verdict is False, "premise: unverified residual"
+        assert block_real_keychain.data[residual_key] == "OLD-ACCOUNT-CREDENTIAL"
+
+        monkeypatch.setattr(_kc, "get_password", locked)
+        macos_switcher._read_account_credentials("9", "idle@example.com")
+        monkeypatch.setattr(_kc, "get_password", healthy_get)
+
+        self._past_the_cooldown(monkeypatch)
+        assert store._read_credentials() == "NEW-ACCOUNT-CREDENTIAL", (
+            "the pinned file mode was re-probed away and the unverified "
+            "Keychain residual answered for the switch"
+        )
