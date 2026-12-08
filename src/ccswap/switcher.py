@@ -8314,6 +8314,19 @@ class ClaudeAccountSwitcher:
             # refresh token to lose on the slot's — is the
             # destruction case.
             return ("oauth-absent", None)
+        # Another slot's stored token needs no oracle. Setup tokens never
+        # resolve (no profile scope), so without this they fail open into
+        # whichever slot ~/.claude.json happens to name.
+        live_access = (live_oauth or {}).get("accessToken")
+        if live_access:
+            for num, acct in data.get("accounts", {}).items():
+                if num == current_account:
+                    continue
+                other = oauth.extract_oauth_data(
+                    self._read_account_credentials(num, acct.get("email", ""))
+                )
+                if other and other.get("accessToken") == live_access:
+                    return ("foreign-synced", num)
         resolved = provenance.get("resolved")
         if resolved is None or provenance.get("live") != original_creds:
             if self._probe_verdicts.get(

@@ -8775,6 +8775,31 @@ class TestProvenanceGuard:
 
     # -- fault-injection timeline -----------------------------------------
 
+    def test_another_slots_setup_token_is_never_backed_into_this_slot(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """Config names slot 1 while the live login is slot 2's setup token.
+        The profile endpoint refuses setup tokens, so identity never resolves;
+        the stored token itself has to say whose it is."""
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = self._A1_BACKUP
+        token = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-ant-oat01-two", "scopes": ["user:inference"],
+        }})
+        creds_store[("2", "account2@example.com")] = token
+        live_state = {"creds": token}
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, live_state,
+        )
+        try:
+            self._run_switch(switcher)
+        finally:
+            for p in patches:
+                p.stop()
+        assert creds_store[("1", "test@example.com")] == self._A1_BACKUP
+
     def test_foreign_credential_preserved_never_backed_into_any_slot(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
