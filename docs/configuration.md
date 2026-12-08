@@ -8,6 +8,8 @@ Tool preferences live in `settings.json` in the backup root; `ccswap config` rea
 ccswap config                              # list effective settings ("(default)" = not set)
 ccswap config get autoswitch.threshold
 ccswap config set autoswitch.threshold 80  # validated: rejects out-of-range values loudly
+ccswap config set ui.quotaDisplay remaining  # count down from 100%
+ccswap config set ui.quotaLabels none        # show a plain percentage in either direction
 ccswap config set ui.view codex             # combined (default), claude, or codex
 ccswap config set ui.mask on                # hide emails and org names in the TUI, mod and statusline
 ccswap config set ui.starPrompt off          # stop asking for a GitHub star after a switch
@@ -23,8 +25,11 @@ ccswap config set autoswitch.model Fable   # per-model switching (see "auto"); F
 ccswap config set autoswitch.threshold5h 85 # 5h gate; unset inherits autoswitch.threshold
 ccswap config set autoswitch.threshold7d 70 # weekly gate, independent of the 5h one
 ccswap config set autoswitch.modelThresholds Fable=40  # Fable gate; Fable=40,Opus=60 for several
+ccswap config set autoswitch.weeklyCaps 3=60  # auto-switch treats slot 3 as full at 60% of its week
+ccswap config set autoswitch.codexThreshold 85  # Codex Weekly gate on its own (unset: threshold7d)
 ccswap config set autoswitch.weeklyThreshold 97  # 7d/model gate when threshold7d/modelThresholds are unset
 ccswap config set autoswitch.homeAccount you@work.com  # auto-switch returns here once it recovers (number or email)
+ccswap config set autoswitch.creditFallback 3  # once every account is spent, use slot 3's extra-usage credits (number or email)
 ccswap config set autoswitch.windows 5h    # switch on the session window only; 7d for weekly-only, both to reset
 ccswap config set autoswitch.warmupFiveHour true  # opt-in Claude warming; uses quota
 ccswap config set autoswitch.codexWarmup true  # opt-in Codex warming in ccswap codex auto; uses quota
@@ -37,15 +42,34 @@ ccswap config set usage.wasteWarningPct 40  # and only when at least this pct is
 ccswap config set usage.headerProbe true    # opt-in: setup-token usage via a 1-token request (see add-token)
 ccswap config set usage.fableProbe true     # opt-in: also their Fable weekly limit, via a 1-token Fable request
 ccswap config set usage.requestLog true    # opt-in: log one line per usage request (slot, token tag, request id, cf-ray)
+ccswap config set usage.resetGrants true   # opt-in: show Claude banked resets, read every 6 hours as Claude Code
 ccswap config set history.enabled off      # stop recording usage history (on by default; see commands.md)
 ccswap config set history.retentionDays 400  # delete monthly history files older than this (1 to 3650)
 ccswap config set notify.command 'notify-send "$CCSWAP_TITLE" "$CCSWAP_MESSAGE"'  # run on auto-switch events (see auto-switching.md)
-ccswap config set notify.events switch,error  # which events run it; default switch,account-quarantined,all-exhausted,error
+ccswap config set notify.events switch,error  # which events run it; default switch,account-quarantined,all-exhausted,error,spend-active,spend-increase
+ccswap config set notify.spendStepUsd 10   # spend-increase fires every 10 (account currency) of extra usage
+ccswap config set autoswitch.creditFallbackAllowUnlimited true  # let creditFallback park on an account with no monthly cap
+ccswap config set guard.blockThreshold 95  # extra-usage guard trips at 95% while overage is allowed (see guard.md)
 ccswap config unset autoswitch.threshold   # back to the default
 ccswap config path                         # the file `set` writes
 ```
 
 `ccswap config --help` lists every key with its valid range and default. Hand-editing the file still works — `ccswap config` is just a safer front door, and it points out any key in the file that nothing reads (a typo, say); `ccswap auto` logs the same keys when it starts. `list` and `get` take `--json` for scripting.
+
+## Quota direction and labels
+
+Open **Settings → General** in the macOS menu bar, or **Settings → Display** in the dashboard. **Quota display** chooses whether a window counts up as quota is used or counts down as quota runs out. Under **Quota labels**, toggle **Used** and **Left** to choose the words that appear after the number. Each quota window shows one percentage.
+
+| Quota labels | Count up | Count down |
+| --- | --- | --- |
+| Neither | 88% | 12% |
+| Used | 88% used | 12% |
+| Left (default) | 88% | 12% left |
+| Both | 88% used | 12% left |
+
+The same preferences apply to all providers and accounts. The switch point follows the chosen direction too. A switch point of 90% used appears as **10%** when counting down with labels off. Setting it to **15%** in that view switches at 85% used.
+
+To save a direction from the CLI, set `ui.quotaDisplay` to `used` (the default) or `remaining`. Set `ui.quotaLabels` to `none`, `used`, `left`, or `both`. The running menu bar and dashboard pick up changes automatically. For a one-time direction override, put `--used` or `--remaining` before the command, for example `ccswap --remaining list`. Stored history and JSON report percent used.
 
 ## Backup and migration
 

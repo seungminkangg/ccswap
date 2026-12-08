@@ -39,6 +39,7 @@ from ccswap.switcher import (
     SECURITY_SERVICE,
     SETUP_TOKEN_SCOPES,
     _format_usage_lines,
+    _usage_rows,
     _usage_entry_lines,
 )
 
@@ -1328,6 +1329,7 @@ class TestSetupTokenHeaderProbeWiring:
             assert mock_fetch.call_args.kwargs["header_probe"] is False
             assert mock_fetch.call_args.kwargs["scoped_probe"] is False
             assert mock_fetch.call_args.kwargs["request_log"] is False
+            assert mock_fetch.call_args.kwargs["reset_grants"] is False
             set_setting(switcher.backup_dir, "usage.headerProbe", "true")
             # A same-second rewrite can keep the mtime; force a visible change.
             path = settings_path(switcher.backup_dir)
@@ -1338,11 +1340,13 @@ class TestSetupTokenHeaderProbeWiring:
             assert mock_fetch.call_args.kwargs["scoped_probe"] is False
             set_setting(switcher.backup_dir, "usage.fableProbe", "true")
             set_setting(switcher.backup_dir, "usage.requestLog", "true")
+            set_setting(switcher.backup_dir, "usage.resetGrants", "true")
             os.utime(path, (time.time() + 10, time.time() + 10))
             stored = {"seven_day": {"pct": 1.0}}
             switcher._fetch_account_usage(self._info(), None, stored)
             assert mock_fetch.call_args.kwargs["scoped_probe"] is True
             assert mock_fetch.call_args.kwargs["request_log"] is True
+            assert mock_fetch.call_args.kwargs["reset_grants"] is True
             # The stored reading rides along: it can pause the Fable probe.
             assert mock_fetch.call_args.kwargs["last_usage"] is stored
 
@@ -1797,8 +1801,9 @@ def _iso_ahead(**delta) -> str:
 class TestListAccountsUsage:
     """Test list_accounts shows usage info."""
 
+    @pytest.mark.parametrize("mode, five_hour", [("used", "10%"), ("remaining", "90% left")])
     def test_list_shows_usage(
-        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys, mode, five_hour
     ):
         sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
         active_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
@@ -1817,18 +1822,22 @@ class TestListAccountsUsage:
         switcher._setup_directories()
         switcher._write_json(switcher.sequence_file, sample_sequence_data)
 
-        with patch.object(switcher, "_read_credentials", return_value=active_creds), \
+        with patch.object(switcher, "_read_active_credentials", return_value=ActiveCredentials(active_creds, False)), \
              patch.object(switcher, "_read_account_credentials", return_value=backup_creds), \
              patch("ccswap.oauth.urllib.request.urlopen", return_value=mock_response):
+            set_setting(switcher.backup_dir, "ui.quotaDisplay", mode)
             switcher.list_accounts()
+            payload = switcher.list_accounts(json_output=True)
 
         output = capsys.readouterr().out
         assert "test@example.com (active)" in output
         assert "account2@example.com" in output
         assert "├ 5h:" in output
-        assert "└ 7d:" in output
-        assert "10%" in output
+        assert "├ 7d:" in output
+        assert "└ use:" in output
+        assert five_hour in output
         assert "50%" in output
+        assert payload["accounts"][0]["usage"]["fiveHour"]["pct"] == 10.0
 
     @pytest.mark.parametrize(
         "mode, tagged",
@@ -1923,8 +1932,8 @@ class TestListAccountsUsage:
             switcher.list_accounts()
 
         output = capsys.readouterr().out
-        assert "5h:   0%" in output
-        assert "7d: 100%" in output
+        assert "5h:    0%" in output  # label column is as wide as "use:"
+        assert "7d:  100%" in output
         assert "usage unavailable" not in output
 
     def test_list_no_credentials(
@@ -2328,6 +2337,32 @@ class TestListAccountsUsage:
         entry = switcher._usage_store.entries(ident1)["1"]
         assert entry.next_poll_at is not None
         assert entry.next_poll_at < time_mod.time() + 86_400.0
+
+    @pytest.mark.parametrize("caps, windows, urgent", [
+        (None, ("5h", "7d"), False),
+        ("1=50", ("5h", "7d"), True),
+        ("1=50", ("5h",), False),  # the weekly window doesn't count, nor its cap
+    ])
+    def test_weekly_caps_reach_the_poll_planner(
+        self, temp_home: Path, mock_claude_config: Path, caps, windows, urgent
+    ):
+        """A capped account nears its switch line sooner, so it is polled
+        at the urgent cadence sooner."""
+        from ccswap import poll_policy
+
+        switcher = ClaudeAccountSwitcher()
+        switcher.set_poll_policy_inputs(90.0, (), windows, weekly_caps=caps)
+        usage = {"five_hour": {"pct": 5}, "seven_day": {"pct": 44}}
+        before = MagicMock(
+            fetched_last_good={"five_hour": {"pct": 5}, "seven_day": {"pct": 34}},
+            poll_interval_s=180.0,
+        )
+        before.recent_429.return_value = False
+        plans = switcher._plans_after_fetch(
+            {"1": FetchRecord(usage=usage)}, {"1": before}, {"1": (None, None, None, None, True)}
+        )
+        _next_at, interval = plans["1"]
+        assert (interval == poll_policy.URGENT_INTERVAL_S) is urgent
 
     def test_replan_new_active_pulls_candidate_plan_to_floor(
         self, temp_home: Path, mock_claude_config: Path
@@ -15715,3 +15750,39 @@ class TestStandbyAccount:
         s = self._three(temp_home)
         record = s._get_sequence_data()["accounts"]["3"]
         assert ClaudeAccountSwitcher._carried_settings(record) == {"standby": True}
+
+
+class TestUsageDetailRows:
+    def _rows(self, **usage):
+        return dict(_usage_rows({"five_hour": {"pct": 5.0}, **usage}))
+
+    def test_spend_off_rows(self):
+        off = lambda **k: self._rows(spend_off=k)["$$"]
+        assert off(reason="out_of_credits", user_disabled=False) == "off   (out of credits)"
+        assert off(reason="out_of_credits", user_disabled=True) == "off   (turned off)"
+        assert off(reason=None, user_disabled=False) == "off"
+
+    def test_limit_reached_marks_the_spend_row(self):
+        spend = {"used": 5.0, "limit": 5.0, "pct": 100.0, "currency": "USD", "limit_reached": True}
+        assert self._rows(spend=spend)["$$"].endswith("  (!)")
+
+    def test_binding_and_share_suffixes(self):
+        rows = self._rows(
+            binding="Fable",
+            scoped=[{"name": "Fable", "pct": 3.0, "share": 50.0}],
+        )
+        assert rows["Fable"].endswith("  max 50% of 7d  binding")
+        assert not rows["5h"].endswith("binding")
+        assert self._rows(binding="5h")["5h"].endswith("  binding")
+
+    def test_early_reset_row(self):
+        due = "2099-01-01T12:00:00+00:00"
+        rows = self._rows(early_resets=[{"window": "5h", "due": due, "seen_at": time.time()}])
+        assert rows["Early"] == f"5h reset early, was due {oauth.format_reset(due)[1]}"
+        # A flag older than a day is gone even when the reading was never refetched.
+        stale = self._rows(early_resets=[{"window": "5h", "due": due, "seen_at": time.time() - 86401}])
+        assert "Early" not in stale
+
+    def test_binding_is_dropped_once_that_window_has_reset(self):
+        rows = self._rows(binding="5h", five_hour={"pct": 5.0, "resets_at": "2000-01-01T00:00:00+00:00"})
+        assert not rows["5h"].endswith("binding")

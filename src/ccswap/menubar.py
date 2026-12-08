@@ -24,7 +24,7 @@ import signal
 import sys
 import time
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import ClassVar
 
@@ -33,6 +33,7 @@ from ccswap.exceptions import ClaudeSwitchError
 from ccswap.fsutil import atomic_write_bytes
 from ccswap.launch_agent import RESTART_MARKER
 from ccswap.printer import warning
+from ccswap.quota_display import QuotaDisplay
 from ccswap.settings import (
     MenuBarConfig,
     load_menubar_settings,
@@ -197,7 +198,7 @@ def _live_countdown(window: dict | str | None, now: float) -> str | None:
     return f"{minutes}m"
 
 
-def _title_figure(window: dict | None, now: float) -> str | None:
+def _title_figure(window: dict | None, now: float, mode: QuotaDisplay) -> str | None:
     """A window's figure for the title: ``"47%"``, or ``"?"`` once its
     recorded reset has passed (``oauth.window_reset_passed``: the stored
     figure describes the window that ended). The placeholder keeps the other
@@ -207,7 +208,7 @@ def _title_figure(window: dict | None, now: float) -> str | None:
     if oauth.window_reset_passed(window, now):
         return "?"
     if isinstance(window, dict) and isinstance(window.get("pct"), (int, float)):
-        return f"{window['pct']:.0f}%"
+        return mode.label(window["pct"])
     return None
 
 
@@ -333,7 +334,8 @@ def _set_tooltip(item, text: str) -> None:
 
 
 def usage_summary(
-    usage: dict | str | None, now: float | None = None, fetched_at: float | None = None
+    usage: dict | str | None, now: float | None = None, fetched_at: float | None = None,
+    mode: QuotaDisplay = QuotaDisplay(),
 ) -> str:
     """One-line usage summary for an account row (reset countdown computed live).
 
@@ -348,6 +350,7 @@ def usage_summary(
     if now is None:
         now = time.time()
     parts: list[str] = []
+    binding = oauth.current_binding(usage)
     rejected = usage.get("rejected")
     if isinstance(rejected, dict):
         # A refused setup-token probe leads the row: the account is at its
@@ -372,9 +375,11 @@ def usage_summary(
         if key in ("seven_day", "weekly"):
             pace_result = pace.compute_pace(window, fetched_at=fetched_at)
         if isinstance(window, dict) and isinstance(window.get("pct"), (int, float)):
-            seg = f"{label} {window['pct']:.0f}%"
+            seg = f"{label} {mode.label(window['pct'])}"
             if pace_result and pace_result.ahead:
                 seg += " (ahead)"
+            if label == binding:
+                seg += " (binding)"
             countdown = _live_countdown(window, now)
             if countdown:
                 seg += f" ({countdown})"  # time until this window resets
@@ -425,7 +430,9 @@ def usage_summary(
             continue
         pace_result = pace.compute_pace(window, fetched_at=fetched_at)
         if isinstance(window, dict) and isinstance(window.get("pct"), (int, float)) and window.get("name"):
-            seg = f"{window['name']} {window['pct']:.0f}%"
+            seg = f"{window['name']} {mode.label(window['pct'])}"
+            if window["name"] == binding:
+                seg += " (binding)"
             if window["pct"] >= 100:
                 seg += " (!)"  # maxed model — the usual reason to switch
             elif pace_result and pace_result.ahead:
@@ -436,8 +443,31 @@ def usage_summary(
             parts.append(seg)
     spend = usage.get("spend")
     if isinstance(spend, dict) and isinstance(spend.get("pct"), (int, float)):
-        parts.append(f"$ {spend['pct']:.0f}%")
+        parts.append(f"$ {spend['pct']:.0f}%" + (" (!)" if spend.get("limit_reached") else ""))
+    elif isinstance(spend, dict) and spend.get("unlimited") and isinstance(spend.get("used"), (int, float)):
+        parts.append(f"$ {spend['used']:.2f} (unlimited)")
+    elif isinstance(usage.get("spend_off"), dict):
+        off = usage["spend_off"]
+        why = ("turned off" if off.get("user_disabled")
+               else str(off["reason"]).replace("_", " ") if off.get("reason") else "")
+        parts.append(f"$ off ({why})" if why else "$ off")
     return " · ".join(parts) if parts else "usage unavailable"
+
+
+def use_plan_text(plan: dict | None) -> str | None:
+    """Short use-plan suffix for an account row ("use now", "after 14:30",
+    "blocked until Dec 9 08:00"); None for no plan or a state with nothing to say."""
+    state = plan.get("state") if isinstance(plan, dict) else None
+    if state == "use-now":
+        return "use now"
+    if state not in ("waiting", "blocked"):
+        return None
+    until = plan.get("until")
+    clock = (
+        oauth.format_reset(datetime.fromtimestamp(until, timezone.utc).isoformat())[1]
+        if isinstance(until, (int, float)) else "?"
+    )
+    return f"after {clock}" if state == "waiting" else f"blocked until {clock}"
 
 
 def format_account_label(
@@ -450,6 +480,8 @@ def format_account_label(
     fetched_at: float | None = None,
     login_expires_at: float | None = None,
     quarantined: bool = False,
+    mode: QuotaDisplay = QuotaDisplay(),
+    use_plan: dict | None = None,
 ) -> str:
     """Build one account row's menu label.
 
@@ -460,7 +492,9 @@ def format_account_label(
     """
     label = f"{alias}  ({email})" if alias else email
     marker = "  (disabled)" if disabled else ""
-    row = f"{num}  {label}{marker}  {usage_summary(usage, now, fetched_at)}"
+    row = f"{num}  {label}{marker}  {usage_summary(usage, now, fetched_at, mode)}"
+    if plan := use_plan_text(use_plan):
+        row += f" · {plan}"
     note = oauth.format_login_expiry(login_expires_at, quarantined, now)
     return f"{row} · {note}" if note else row
 
@@ -491,12 +525,12 @@ def _scoped_max(usage: dict | str | None, duration: str, now: float | None = Non
     return max(pcts) if pcts else None
 
 
-def _scoped_figure(usage: dict | str | None, duration: str, now: float) -> str | None:
+def _scoped_figure(usage: dict | str | None, duration: str, now: float, mode: QuotaDisplay) -> str | None:
     """The title figure for an account with only scoped windows of one duration:
     the highest live pct, ``?`` when every such bucket's reset has passed."""
     p = _scoped_max(usage, duration, now)
     if p is not None:
-        return f"{p:.0f}%"
+        return mode.label(p)
     if isinstance(usage, dict) and any(
         isinstance(w, dict) and w.get("window") == duration and oauth.window_reset_passed(w, now)
         for w in usage.get("scoped") or []
@@ -548,6 +582,7 @@ def format_title(
     *,
     attention: bool = False,
     icon: bool = True,
+    mode: QuotaDisplay = QuotaDisplay(),
 ) -> str:
     """Build the menu-bar title from the active account and settings.
 
@@ -573,7 +608,7 @@ def format_title(
         (seven, "weekly", ("7d", "both")),
     ):
         if settings.title_pct in shown_in:
-            figure = _title_figure(window, now) or _scoped_figure(active_usage, duration, now)
+            figure = _title_figure(window, now, mode) or _scoped_figure(active_usage, duration, now, mode)
             if figure is not None:
                 # Labelled: a lone bare figure does not say which window it is.
                 segments.append(f"{'7d' if duration == 'weekly' else duration} {figure}")
@@ -583,7 +618,7 @@ def format_title(
         # is already summarised by the 5h / weekly maxima above, so listing
         # every group would just repeat them at length.
         for window in active_usage.get("scoped") or []:
-            figure = _title_figure(window, now)
+            figure = _title_figure(window, now, mode)
             if figure is not None and window.get("name"):
                 segments.append(f"{window['name']} {figure}")
     if not segments:

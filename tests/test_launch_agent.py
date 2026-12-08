@@ -54,6 +54,7 @@ def _router(responses: dict[str, subprocess.CompletedProcess]):
 def test_build_plist_is_parseable_and_runs_the_menubar_subcommand(tmp_path):
     parsed = plistlib.loads(launch_agent.build_plist(PROGRAM, home=tmp_path))
     assert parsed["Label"] == launch_agent.LABEL
+    assert parsed["AssociatedBundleIdentifiers"] == ["com.ccswap.menubar"]
     assert parsed["ProgramArguments"] == [*PROGRAM, "menubar"]
     assert parsed["RunAtLoad"] is True
 
@@ -251,6 +252,19 @@ def test_resolve_program_falls_back_to_the_interpreter_without_a_script(tmp_path
             assert launch_agent.resolve_program() == [sys.executable, "-m", "ccswap"]
 
 
+def test_menu_bar_without_a_console_script_uses_the_original_install(tmp_path, monkeypatch):
+    from ccswap.update_check import INSTALL_PREFIX_ENV
+
+    python = tmp_path / "bin" / "python"
+    python.parent.mkdir()
+    python.touch()
+    monkeypatch.setenv(INSTALL_PREFIX_ENV, str(tmp_path))
+    monkeypatch.setattr("ccswap.app_bundle.in_bundle", lambda: True)
+    monkeypatch.setattr(launch_agent.sys, "argv", ["__main__.py"])
+    monkeypatch.setattr(launch_agent.shutil, "which", lambda name: None)
+    assert launch_agent.resolve_program() == [str(python), "-m", "ccswap"]
+
+
 def test_resolve_program_ignores_an_argv0_that_is_not_cswap(tmp_path):
     # Running through pytest, argv[0] is the test runner — not a thing launchd
     # should be pointed at.
@@ -264,6 +278,74 @@ def test_resolve_program_ignores_an_argv0_that_is_not_cswap(tmp_path):
 
 
 # --- install ---------------------------------------------------------------
+
+
+def test_menubar_login_switch_respects_an_existing_cli_registration(tmp_path):
+    with patch.object(launch_agent, "_launchctl", return_value=_completed()) as launchctl:
+        with patch.object(launch_agent, "is_loaded", return_value=False):
+            launch_agent.install(home=tmp_path, program=PROGRAM, uid=UID)
+        launchctl.reset_mock()
+        path = launch_agent.plist_path(home=tmp_path)
+        original = path.read_bytes()
+        launch_agent.set_menubar_login(True, tmp_path)
+        assert path.read_bytes() == original
+        launch_agent.set_menubar_login(False, tmp_path)
+        launch_agent.set_menubar_login(False, tmp_path)
+        assert not path.exists()
+        launchctl.assert_not_called()
+
+
+def _stub_service_management(monkeypatch, status):
+    """Fake Foundation/ServiceManagement; returns the paths the status lookup received."""
+    import types
+
+    seen = []
+    foundation = types.SimpleNamespace(NSURL=types.SimpleNamespace(fileURLWithPath_=lambda p: ("url", p)))
+
+    def status_for(url):
+        seen.append(url[1])
+        return status
+
+    sm = types.SimpleNamespace(
+        SMAppService=types.SimpleNamespace(statusForLegacyURL_=status_for),
+        SMAppServiceStatusEnabled=1,
+        SMAppServiceStatusRequiresApproval=2,
+    )
+    monkeypatch.setitem(sys.modules, "Foundation", foundation)
+    monkeypatch.setitem(sys.modules, "ServiceManagement", sm)
+    return seen
+
+
+@pytest.mark.parametrize(("status", "expected"), [(1, "on"), (2, "requiresApproval")])
+def test_menubar_login_status_maps_the_native_approval_state(tmp_path, monkeypatch, status, expected):
+    path = launch_agent.plist_path(home=tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"")
+    seen = _stub_service_management(monkeypatch, status)
+    assert launch_agent.menubar_login_status(tmp_path) == expected
+    assert seen == [str(path)]
+
+
+def test_menubar_login_status_without_the_native_api_trusts_the_plist(tmp_path, monkeypatch):
+    path = launch_agent.plist_path(home=tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"")
+    monkeypatch.setitem(sys.modules, "ServiceManagement", None)  # import raises ImportError
+    assert launch_agent.menubar_login_status(tmp_path) == "on"
+
+
+def test_menubar_login_status_is_off_without_a_plist_and_never_asks_macos(tmp_path, monkeypatch):
+    seen = _stub_service_management(monkeypatch, 2)
+    assert launch_agent.menubar_login_status(tmp_path) == "off"
+    assert seen == []
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="real ServiceManagement framework")
+def test_menubar_login_status_names_exist_in_the_real_framework():
+    # The stubs above can't catch a renamed selector or constant; the real module can.
+    sm = pytest.importorskip("ServiceManagement")
+    assert callable(sm.SMAppService.statusForLegacyURL_)
+    assert sm.SMAppServiceStatusRequiresApproval == 2
 
 
 def test_install_writes_the_plist_and_bootstraps_it(tmp_path):
@@ -578,6 +660,20 @@ def test_restart_running_restarts_only_services_with_a_process(tmp_path):
     assert _kicks(mock) == [["launchctl", "kickstart", "-k", f"gui/{UID}/{launch_agent.HUB_LABEL}"]]
     # The menu bar restarts itself once no credential write is in flight.
     kill.assert_called_once_with(42, launch_agent.signal.SIGUSR1)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no SIGUSR1 on Windows")
+def test_restart_running_skips_the_named_services(tmp_path):
+    # `ccswap upgrade` skips a menu bar the new build can't start.
+    (tmp_path / launch_agent.RESTART_MARKER).write_text("42")
+    with (
+        _launchd({launch_agent.LABEL: [42], launch_agent.HUB_LABEL: [43]}) as mock,
+        patch.object(launch_agent.os, "kill") as kill,
+    ):
+        restarted = launch_agent.restart_running(uid=UID, backup_dir=tmp_path, skip=(launch_agent.LABEL,))
+    assert restarted == {launch_agent.HUB_LABEL: True}
+    assert _kicks(mock) == [["launchctl", "kickstart", "-k", f"gui/{UID}/{launch_agent.HUB_LABEL}"]]
+    kill.assert_not_called()
 
 
 @pytest.mark.parametrize("marker", [None, "41", "junk"])

@@ -796,36 +796,6 @@ def test_no_resume_without_a_confirmed_restart(accounts, mac, sent):
     assert result["desktop"]["state"] == "relaunch-failed" and sent() == []
 
 
-def test_only_one_live_codex_engine_runs(accounts, monkeypatch):
-    from ccswap import autoswitch
-
-    switcher, _home = accounts
-    holder = autoswitch.live_engine_lock(switcher.backup_dir, "codex")
-    assert holder.acquire()  # A menu bar, TUI or `ccswap auto` already live.
-    try:
-        events = []
-        live = _engine(switcher, events)
-        monkeypatch.setattr(live, "tick", lambda: pytest.fail("must not tick"))
-        monkeypatch.setattr(autoswitch.time, "sleep", lambda _s: None)
-        real = autoswitch.acquire_live_lock
-        monkeypatch.setattr("ccswap.codex_autoswitch.acquire_live_lock",
-                            lambda *a, **kw: real(*a, **{**kw, "wait": 0}))
-        assert live.run_loop() == 1
-        assert events[-1].kind == "error" and "already running" in events[-1].message
-        assert autoswitch.live_engine_running(switcher.backup_dir, "codex")
-
-        stopping = _engine(switcher, [])  # Stopped while waiting: a quiet exit.
-        stopping.stop()
-        assert stopping.run_loop() == 0
-
-        watcher = _engine(switcher, [], dry_run=True)  # Dry-run never needs the lock.
-        monkeypatch.setattr(watcher, "tick", lambda: watcher.stop())
-        assert watcher.run_loop() == 0
-    finally:
-        holder.release()
-    assert not autoswitch.live_engine_running(switcher.backup_dir, "codex")
-
-
 def test_polled_process_scan_takes_the_no_fork_spawn_path(monkeypatch):
     # The menu bar scans every refresh; a forked ps re-arms libmalloc's
     # MallocStackLogging hook and spams its stderr log (claude-swap #517).

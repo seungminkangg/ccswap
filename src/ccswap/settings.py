@@ -36,6 +36,7 @@ from pathlib import Path
 from ccswap.exceptions import ConfigError
 from ccswap.fsutil import atomic_write_text, publish_target
 from ccswap.locking import FileLock
+from ccswap.quota_display import QuotaDirection, QuotaDisplay, QuotaLabels, quota_display_override
 
 SETTINGS_SCHEMA_VERSION = 1
 SETTINGS_FILENAME = "settings.json"
@@ -89,24 +90,16 @@ class AutoSwitchSettings:
     # weekly window, and a model like Fable can each have their own wall.
     threshold_5h: float | None = None
     threshold_7d: float | None = None
+    # Codex's Weekly gate on its own. None uses threshold_7d, which is tuned
+    # for Claude's two windows; Antigravity keeps threshold_7d either way.
+    codex_threshold: float | None = None
     # "Fable=40" or "Fable=40,Opus=70". Named models become gates even when
     # absent from ``model``; a model listed in ``model`` without an entry
     # here still uses ``threshold``.
     model_thresholds: str | None = None
-    # Slot number or email of an account with extra-usage credits enabled. When
-    # every other account is over its gates the engine parks there and spends
-    # credits instead of running the active account into its hard limit; it
-    # leaves once a peer is back under the threshold by hysteresisPct.
-    credit_fallback: str | None = None
-    # "3=60" or "3=60,a@b.com=50": per-account 7d ceilings, for borrowed
-    # accounts whose owner needs the rest of the week. The engine treats the
-    # cap as that account's 100%.
+    # "3=60": slot 3 counts as full once its 7d window reaches 60%, for an
+    # account you share or borrow. Decisions only; the display keeps 60%.
     weekly_caps: str | None = None
-    # Codex's own gate for both its windows. None reuses threshold5h /
-    # threshold7d (Claude 7d maps to Codex Weekly), which suits Claude's two
-    # windows but leaves a Codex account, with its single weekly window and a
-    # desktop app that can only switch while idle, too little runway.
-    codex_threshold: float | None = None
     # Real, quota-consuming Haiku requests; deliberately opt-in.
     warmup_five_hour: bool = False
     # Real, quota-consuming Codex requests; separate so Claude-only users
@@ -120,6 +113,12 @@ class AutoSwitchSettings:
     # below every gate by ``hysteresis_pct`` and never proactively leaves it
     # while it is below its gates. None = no preferred account.
     home_account: str | None = None
+    # Account to move to once every account is spent, while it has extra-usage
+    # credits left. Stored like ``home_account``. None = off.
+    credit_fallback: str | None = None
+    # Allow creditFallback to park on an account with unlimited (uncapped)
+    # extra-usage spend. Off by default so paid overage never runs uncapped.
+    credit_fallback_allow_unlimited: bool = False
     # Also switch the shared Antigravity login from ``ccswap auto``, using the
     # same threshold, gates, cooldown and strategy on its Gemini quota.
     # Opt-in like Codex auto-switching.
@@ -142,6 +141,12 @@ class UiSettings:
     mask: bool = False
     star_prompt: bool = True
     org_tag: str = "auto"
+    quota_display: QuotaDirection = QuotaDirection.USED
+    quota_labels: QuotaLabels = QuotaLabels.LEFT
+
+    @property
+    def effective_quota_display(self) -> QuotaDisplay:
+        return QuotaDisplay(quota_display_override.get() or self.quota_display, self.quota_labels)
 
 
 @dataclass(frozen=True)
@@ -225,6 +230,11 @@ class UsageSettings:
     ``request_log``: log one INFO line per usage endpoint request (outcome,
     slot, a token tag, process, request and cf-ray ids) so a 429 can be traced
     to what sent it. Off by default; it adds no request.
+
+    ``reset_grants``: also read each Claude account's banked limit resets.
+    The usage endpoint reports them only to Claude Code, so that request names
+    the installed Claude Code version as its client. Asked at most every six
+    hours per account; opt-in because ccswap otherwise identifies as itself.
     """
 
     header_probe: bool = False
@@ -235,6 +245,7 @@ class UsageSettings:
     waste_warning_pct: int = 40
     fable_probe: bool = False
     request_log: bool = False
+    reset_grants: bool = False
 
 
 @dataclass(frozen=True)
@@ -253,7 +264,7 @@ class HistorySettings:
 # Event kinds ``notify.events`` selects by default: the ones a person away
 # from the terminal would act on. ``poll``, ``sleep`` and ``no-switch`` fire
 # every tick and are never sent unless named.
-NOTIFY_DEFAULT_EVENTS = "switch,account-quarantined,all-exhausted,error"
+NOTIFY_DEFAULT_EVENTS = "switch,account-quarantined,all-exhausted,error,spend-active,spend-increase"
 
 
 @dataclass(frozen=True)
@@ -267,6 +278,16 @@ class NotifySettings:
 
     command: str | None = None
     events: str = NOTIFY_DEFAULT_EVENTS
+    spend_step_usd: float = 5.0
+
+
+@dataclass(frozen=True)
+class GuardSettings:
+    """Loopback extra-usage guard proxy settings (``guard`` section); see ``guard.py``."""
+
+    port: int = 8318
+    block_extra_usage: bool = True
+    block_threshold: float = 98.0
 
 
 TITLE_PCT_CHOICES: tuple[str, ...] = ("off", "5h", "7d", "both")
@@ -303,6 +324,7 @@ _SECTION_DEFAULT_SOURCES = {
     "codex": CodexSettings,
     "usage": UsageSettings,
     "notify": NotifySettings,
+    "guard": GuardSettings,
     "menubar": MenuBarConfig,
     "telemetry": TelemetrySettings,
     "history": HistorySettings,
@@ -433,20 +455,16 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             help="Claude 7d and Codex Weekly gate; unset uses autoswitch.threshold",
         ),
         SettingSpec(
+            "autoswitch", "codexThreshold", "codex_threshold", "optional_float", 1.0, 99.9,
+            help="Codex Weekly gate on its own; unset uses autoswitch.threshold7d",
+        ),
+        SettingSpec(
             "autoswitch", "modelThresholds", "model_thresholds", "model_thresholds",
             help="Per-model gates, e.g. Fable=40 or Fable=40,Opus=70 (each 1-99.9)",
         ),
         SettingSpec(
-            "autoswitch", "creditFallback", "credit_fallback", "string",
-            help="Account (num|email) whose extra-usage credits take over when all are spent",
-        ),
-        SettingSpec(
-            "autoswitch", "weeklyCaps", "weekly_caps", "string",
-            help="Per-account 7d ceilings treated as 100%, e.g. 3=60 or 3=60,a@b.com=50",
-        ),
-        SettingSpec(
-            "autoswitch", "codexThreshold", "codex_threshold", "optional_float", 1.0, 99.9,
-            help="Codex 5h/Weekly gate; unset reuses threshold5h/threshold7d",
+            "autoswitch", "weeklyCaps", "weekly_caps", "model_thresholds",
+            help="Treat an account as full at part of its weekly limit, e.g. 3=60 (slot=pct)",
         ),
         SettingSpec(
             "autoswitch", "antigravity", "antigravity", "bool",
@@ -461,8 +479,24 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             help="Account to return to once it recovers (email; 'config set' accepts a number or email)",
         ),
         SettingSpec(
+            "autoswitch", "creditFallback", "credit_fallback", "string",
+            help="Account with extra-usage credits to use once every account is spent (number or email)",
+        ),
+        SettingSpec(
+            "autoswitch", "creditFallbackAllowUnlimited", "credit_fallback_allow_unlimited", "bool",
+            help="Allow creditFallback to park on an account with unlimited (uncapped) extra-usage spend",
+        ),
+        SettingSpec(
             "ui", "theme", "theme", "choice", choices=("dark", "light", "auto"),
             help="Color theme; auto follows the terminal background",
+        ),
+        SettingSpec(
+            "ui", "quotaDisplay", "quota_display", "choice", choices=tuple(QuotaDirection),
+            help="Show the percentage of quota used or remaining",
+        ),
+        SettingSpec(
+            "ui", "quotaLabels", "quota_labels", "choice", choices=tuple(QuotaLabels),
+            help="Words to show after quota percentages: used, left, both, or none",
         ),
         SettingSpec(
             "ui", "orgTag", "org_tag", "choice", choices=("auto", "on", "off"),
@@ -486,7 +520,8 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             choices=("auto", "file"),
             help=(
                 "macOS: file never touches the Keychain (for headless/SSH-only "
-                "machines); auto detects it"
+                "machines); auto detects it. A running `ccswap guard` reads it "
+                "once at start, so restart the guard after a change"
             ),
         ),
         SettingSpec(
@@ -512,6 +547,22 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "notify", "events", "events", "string",
             help="Comma-separated auto-switch event kinds that run notify.command",
+        ),
+        SettingSpec(
+            "notify", "spendStepUsd", "spend_step_usd", "float", 0.01, 10000.0,
+            help="Spend increase per account, in the account's billing currency, that triggers a spend-increase notification",
+        ),
+        SettingSpec(
+            "guard", "port", "port", "int", 1024, 65535,
+            help="Loopback port for `ccswap guard serve` (ANTHROPIC_BASE_URL proxy)",
+        ),
+        SettingSpec(
+            "guard", "blockExtraUsage", "block_extra_usage", "bool",
+            help="Block POST /v1/messages locally with HTTP 429 once paid extra usage or threshold is reached",
+        ),
+        SettingSpec(
+            "guard", "blockThreshold", "block_threshold", "float", 50.0, 100.0,
+            help="Utilization percentage at which `ccswap guard` trips and blocks further message requests",
         ),
         SettingSpec(
             "updates", "check", "check", "bool",
@@ -548,6 +599,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "usage", "requestLog", "request_log", "bool",
             help="Log one line per usage request (slot, token tag, request id, cf-ray) to trace a 429 (opt-in)",
+        ),
+        SettingSpec(
+            "usage", "resetGrants", "reset_grants", "bool",
+            help="Show Claude banked resets, read every 6 hours as the installed Claude Code (opt-in)",
         ),
         SettingSpec(
             "usage", "wasteWarning", "waste_warning", "bool",
@@ -735,6 +790,17 @@ def _format_pct(pct: float) -> str:
     return str(int(pct)) if float(pct).is_integer() else str(pct)
 
 
+def _is_slot_name(name: str) -> bool:
+    # ASCII only: "²".isdigit() is True, but int("²") raises.
+    return name.isascii() and name.isdigit()
+
+
+def weekly_cap_map(value: str | None) -> dict[str, float]:
+    """``autoswitch.weeklyCaps`` as slot -> cap pct (non-slot names dropped)."""
+    # "03" names slot 3: slots are stored and looked up without leading zeros.
+    return {str(int(name)): pct for name, pct in parse_model_thresholds(value) if _is_slot_name(name)}
+
+
 def parse_model_thresholds(value: str | None) -> tuple[tuple[str, float], ...]:
     """Lenient ``"Fable=40, Opus=70"`` parse for load time.
 
@@ -788,16 +854,19 @@ def with_model_threshold(
     return format_model_thresholds(tuple(kept))
 
 
-def parse_model_thresholds_strict(raw_value: str) -> str:
+def parse_model_thresholds_strict(
+    raw_value: str, dotted: str = "autoswitch.modelThresholds", example: str = "Fable=40"
+) -> str:
     """CLI parse: every pair must be ``Name=PCT`` inside the threshold band.
 
-    Returns the canonical ``Fable=40,Opus=70`` spelling.
+    Returns the canonical ``Fable=40,Opus=70`` spelling. ``dotted`` and
+    ``example`` name the key in errors (``autoswitch.weeklyCaps`` uses it too).
     """
     value = raw_value.strip()
     if not value:
         raise ConfigError(
-            "autoswitch.modelThresholds expects Name=PCT pairs (e.g. Fable=40); "
-            "use 'ccswap config unset autoswitch.modelThresholds' to clear it"
+            f"{dotted} expects Name=PCT pairs (e.g. {example}); "
+            f"use 'ccswap config unset {dotted}' to clear it"
         )
     lo, hi = _pct_bounds()
     parsed: list[tuple[str, float]] = []
@@ -808,26 +877,26 @@ def parse_model_thresholds_strict(raw_value: str) -> str:
             continue
         if "=" not in piece:
             raise ConfigError(
-                "autoswitch.modelThresholds expects Name=PCT pairs "
-                f"(e.g. Fable=40), got '{piece}'"
+                f"{dotted} expects Name=PCT pairs "
+                f"(e.g. {example}), got '{piece}'"
             )
         name, raw = piece.split("=", 1)
         name = name.strip()
         if not name:
             raise ConfigError(
-                "autoswitch.modelThresholds expects Name=PCT pairs "
-                f"(e.g. Fable=40), got '{piece}'"
+                f"{dotted} expects Name=PCT pairs "
+                f"(e.g. {example}), got '{piece}'"
             )
         try:
             pct = float(raw.strip())
         except ValueError:
             raise ConfigError(
-                "autoswitch.modelThresholds expects a number after '=', "
+                f"{dotted} expects a number after '=', "
                 f"got '{piece}'"
             ) from None
         if not lo <= pct <= hi:
             raise ConfigError(
-                "autoswitch.modelThresholds percentages must be between "
+                f"{dotted} percentages must be between "
                 f"{format_setting_value(lo)} and {format_setting_value(hi)}, "
                 f"got '{piece}'"
             )
@@ -838,7 +907,7 @@ def parse_model_thresholds_strict(raw_value: str) -> str:
         parsed.append((name, pct))
     if not parsed:
         raise ConfigError(
-            "autoswitch.modelThresholds expects Name=PCT pairs (e.g. Fable=40)"
+            f"{dotted} expects Name=PCT pairs (e.g. {example})"
         )
     return format_model_thresholds(tuple(parsed))
 
@@ -944,7 +1013,13 @@ def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
             else:
                 kwargs[spec.field] = (
                     value is True
-                    if spec.field in ("warmup_five_hour", "codex_warmup", "antigravity", "antigravity_warmup")
+                    if spec.field in (
+                        "warmup_five_hour",
+                        "codex_warmup",
+                        "antigravity",
+                        "antigravity_warmup",
+                        "credit_fallback_allow_unlimited",
+                    )
                     else bool(value)
                 )
         elif spec.kind == "string":
@@ -983,6 +1058,14 @@ def _read_raw(path: Path) -> dict:
     return _overlay(_read_file(path), _read_file(path.with_name(LOCAL_SETTINGS_FILENAME)))
 
 
+def _split_quota_preferences(raw: dict) -> dict:
+    # Earlier fork builds stored "both"/"none" in the direction field.
+    ui = raw.get("ui")
+    if isinstance(ui, dict) and ui.get("quotaDisplay") in ("both", "none"):
+        ui.setdefault("quotaLabels", ui.pop("quotaDisplay"))
+    return raw
+
+
 def _read_file(path: Path) -> dict:
     try:
         raw = json.loads(path.read_text(encoding="utf-8").strip() or "{}")
@@ -994,7 +1077,7 @@ def _read_file(path: Path) -> dict:
     if not isinstance(raw, dict):
         _logger.warning("%s is not a JSON object; using defaults", path)
         return {}
-    return raw
+    return _split_quota_preferences(raw)
 
 
 def _nearest(name: str, valid: tuple[str, ...]) -> str | None:
@@ -1114,9 +1197,17 @@ def load_ui_settings(backup_root: Path) -> UiSettings:
             org_tag, default.org_tag,
         )
         org_tag = default.org_tag
+    quota_display = section.get("quotaDisplay", default.quota_display)
+    if quota_display not in SETTING_SPECS["ui.quotaDisplay"].choices:
+        _logger.warning("settings.json: unsupported ui.quotaDisplay %r; using used", quota_display)
+        quota_display = default.quota_display
+    quota_labels = section.get("quotaLabels", default.quota_labels)
+    if quota_labels not in SETTING_SPECS["ui.quotaLabels"].choices:
+        _logger.warning("settings.json: unsupported ui.quotaLabels %r; using left", quota_labels)
+        quota_labels = default.quota_labels
     return UiSettings(
         theme=theme, view=view, mask=mask, star_prompt=star_prompt,
-        org_tag=org_tag,
+        org_tag=org_tag, quota_display=QuotaDirection(quota_display), quota_labels=QuotaLabels(quota_labels),
     )
 
 
@@ -1368,7 +1459,53 @@ def load_notify_settings(backup_root: Path) -> NotifySettings:
                 "settings.json: notify.%s must be a non-empty string, got %r; using %r",
                 key, value, getattr(default, field_name),
             )
+    step = section.get("spendStepUsd")
+    if step is not None:
+        if isinstance(step, (int, float)) and not isinstance(step, bool) and 0.01 <= float(step) <= 10000.0:
+            values["spend_step_usd"] = float(step)
+        else:
+            _logger.warning(
+                "settings.json: notify.spendStepUsd must be a number in [0.01, 10000], got %r; using %r",
+                step, default.spend_step_usd,
+            )
     return NotifySettings(**values)
+
+
+def load_guard_settings(backup_root: Path) -> GuardSettings:
+    """Read the ``guard`` section of ``settings.json``."""
+    section = _read_raw(settings_path(backup_root)).get("guard")
+    default = GuardSettings()
+    if not isinstance(section, dict):
+        return default
+    values: dict[str, object] = {}
+    port = section.get("port")
+    if port is not None:
+        if isinstance(port, int) and not isinstance(port, bool) and 1024 <= port <= 65535:
+            values["port"] = port
+        else:
+            _logger.warning(
+                "settings.json: guard.port must be an integer in [1024, 65535], got %r; using %r",
+                port, default.port,
+            )
+    block = section.get("blockExtraUsage")
+    if block is not None:
+        if isinstance(block, bool):
+            values["block_extra_usage"] = block
+        else:
+            _logger.warning(
+                "settings.json: guard.blockExtraUsage must be true or false, got %r; using %r",
+                block, default.block_extra_usage,
+            )
+    threshold = section.get("blockThreshold")
+    if threshold is not None:
+        if isinstance(threshold, (int, float)) and not isinstance(threshold, bool) and 50.0 <= float(threshold) <= 100.0:
+            values["block_threshold"] = float(threshold)
+        else:
+            _logger.warning(
+                "settings.json: guard.blockThreshold must be a number in [50, 100], got %r; using %r",
+                threshold, default.block_threshold,
+            )
+    return GuardSettings(**values)
 
 
 def save_settings(backup_root: Path, settings: AutoSwitchSettings) -> None:
@@ -1434,6 +1571,13 @@ def parse_setting_value(spec: SettingSpec, raw_value: str):
             )
         return value
     if spec.kind == "model_thresholds":
+        if spec.dotted == "autoswitch.weeklyCaps":
+            value = parse_model_thresholds_strict(raw_value, spec.dotted, "3=60")
+            if not all(_is_slot_name(name) for name, _ in parse_model_thresholds(value)):
+                raise ConfigError(
+                    f"{spec.dotted} names accounts by slot number, e.g. 3=60"
+                )
+            return value
         return parse_model_thresholds_strict(raw_value)
     kind = "float" if spec.kind == "optional_float" else spec.kind
     try:
@@ -1494,7 +1638,7 @@ def _read_raw_for_write(path: Path) -> dict:
             f"{path} is not a JSON object; fix or delete it before "
             "changing settings"
         )
-    return raw
+    return _split_quota_preferences(raw)
 
 
 def set_setting(backup_root: Path, dotted_key: str, raw_value: str):
@@ -1574,6 +1718,7 @@ def effective_settings(
         "menubar": load_menubar_settings(backup_root),
         "telemetry": load_telemetry_settings(backup_root),
         "notify": load_notify_settings(backup_root),
+        "guard": load_guard_settings(backup_root),
         "history": load_history_settings(backup_root),
     }
     rows = []

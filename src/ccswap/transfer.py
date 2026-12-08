@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ccswap import __version__
+import ccswap
 from ccswap.credentials import looks_like_api_key
 from ccswap.exceptions import (
     ConfigError,
@@ -291,7 +291,7 @@ def export_accounts(
         "version": FORMAT_VERSION,
         "exportedAt": get_timestamp(),
         "exportedFrom": _PLATFORM_TAG.get(switcher.platform, "unknown"),
-        "swapVersion": __version__,
+        "swapVersion": ccswap.__version__,
         "encrypted": False,
         "activeAccountNumber": active_in_payload,
         "accounts": accounts_payload,
@@ -765,7 +765,10 @@ def import_usage(
         readings[num] = (usage, float(age_s))
         identities[num] = (email, org_uuid)
 
-    adopted = switcher._usage_store.adopt(readings, identities, hold_s=hold_s)
+    adopted = switcher._usage_store.adopt(
+        readings, identities, hold_s=hold_s,
+        banked_resets=switcher._usage_settings().reset_grants,
+    )
     for num, (email, _org_uuid) in identities.items():
         if num in adopted:
             _eprint(f"Adopted usage for {email} → slot {num}")

@@ -23,16 +23,15 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen, Screen
 from textual.widgets import Label, RichLog, Static
+from textual.worker import WorkerState
 
 from ccswap.autoswitch import (
     AutoSwitchEngine,
     AutoSwitchEvent,
     binding_pct,
-    live_elsewhere_message,
-    live_engine_running,
-    pct_label,
+    weekly_capped,
 )
-from ccswap.codex_autoswitch import CodexAutoSwitchEngine
+from ccswap.codex_autoswitch import CodexAutoSwitchEngine, _codex_gates
 from ccswap.i18n import localize_bindings, mark
 from ccswap.models import AccountsSnapshot
 from ccswap.oauth import window_reset_passed
@@ -44,10 +43,12 @@ from ccswap.settings import (
     parse_model_names,
     parse_model_thresholds,
     parse_window_selection,
+    weekly_cap_map,
 )
 from ccswap.tui import data
 from ccswap.tui.modals import ConfirmModal
 from ccswap.tui.overview import HeaderBar
+from ccswap.quota_display import QuotaDirection, QuotaDisplay
 from ccswap.tui.theme import Palette
 from ccswap.tui.widgets import AccountsPanel, CswapFooter
 
@@ -68,7 +69,7 @@ _QUIET_KINDS = {"poll", "no-switch", "sleep", "account-unquarantined"}
 
 
 def event_text(
-    event: AutoSwitchEvent, *, palette: Palette = Palette.DARK, mask: bool = False
+    event: AutoSwitchEvent, *, palette: Palette = Palette.DARK, mask: bool = False, mode: QuotaDisplay = QuotaDisplay(),
 ) -> Text:
     """Log line for one engine event, styled like the CLI's human renderer.
 
@@ -80,7 +81,9 @@ def event_text(
         style = getattr(palette, role)
     else:
         style = palette.muted if event.kind in _QUIET_KINDS else palette.foreground
-    body = data.mask_emails_in_text(event.human()) if mask else event.human()
+    body = event.human(mode)
+    if mask:
+        body = data.mask_emails_in_text(body)
     text = Text()
     text.append(f"{data.clock_stamp()}  ", style=palette.muted)
     text.append(body, style=style)
@@ -169,14 +172,9 @@ class AutoScreen(Screen):
         self._update_summary()
         self.watch(self.app, "snapshots", self._on_snapshots)
         self.watch(self.app, "theme", self._on_theme_change)
-        self.watch(self.app, "mask_accounts", self._on_mask_change)
+        self.watch(self.app, "mask_accounts", self._on_display_change)
+        self.watch(self.app, "quota_display", self._on_display_change, init=False)
         self._start_engine(dry_run=True)
-        if self._live_elsewhere():
-            self._log_note(f"— {live_elsewhere_message(self.provider)}; watching only —")
-
-    def _live_elsewhere(self) -> bool:
-        return live_engine_running(self.app.switcher_for(self.provider).backup_dir,
-                                   self.provider)
 
     def on_unmount(self) -> None:
         if self._engine is not None:
@@ -258,7 +256,7 @@ class AutoScreen(Screen):
     def action_threshold_step(self, delta: float) -> None:
         if not self._adjusting:
             return
-        self._step_selected(float(delta))
+        self._step_selected(-delta if self.app.quota_display.direction == QuotaDirection.REMAINING else delta)
 
     def clear_selected_gate(self) -> None:
         """Return the selected 5h/7d/Fable gate to the shared threshold."""
@@ -327,16 +325,16 @@ class AutoScreen(Screen):
 
     def _format_gate(self, key: str) -> str:
         if key == "all":
-            label = f"{pct_label(self._settings.threshold)}%"
+            label = self.app.quota_display.switch_point(self._settings.threshold)
             if self._settings.threshold != self._configured_threshold:
                 label += self.app.gettext("  session")
             return label
         value = self._explicit_gate(key)
         if value is None:
-            return self.app.gettext("inherit ({threshold}%)").format(
-                threshold=pct_label(self._settings.threshold)
+            return self.app.gettext("inherit ({threshold})").format(
+                threshold=self.app.quota_display.switch_point(self._settings.threshold)
             )
-        return f"{pct_label(value)}%"
+        return self.app.quota_display.switch_point(value)
 
     def _end_adjust(self) -> None:
         self._adjusting = False
@@ -355,15 +353,15 @@ class AutoScreen(Screen):
         if threshold_changed and not gates_changed:
             self._log_note(
                 self.app.gettext(
-                    "— threshold set to {threshold}{percent} for this session —"
-                ).format(threshold=pct_label(self._settings.threshold), percent="%")
+                    "— threshold set to {threshold} for this session —"
+                ).format(threshold=self.app.quota_display.switch_point(self._settings.threshold))
             )
             return
         parts = []
         if threshold_changed:
             parts.append(
-                self.app.gettext("threshold {percentage}% (session)").format(
-                    percentage=pct_label(self._settings.threshold)
+                self.app.gettext("threshold {percentage} (session)").format(
+                    percentage=self.app.quota_display.switch_point(self._settings.threshold)
                 )
             )
         for key, label in self._adjust_categories():
@@ -385,30 +383,22 @@ class AutoScreen(Screen):
     def _update_summary(self) -> None:
         palette = Palette.from_theme(self.app.current_theme)
         text = Text()
-        text.append(self.app.gettext("auto-switch · "))
+        text.append(self.app.gettext("auto-switch"))
+        mode = self.app.quota_display
         text.append(
-            self.app.gettext("threshold {percentage}%").format(
-                percentage=pct_label(self._settings.threshold)
-            ),
+            self.app.gettext(" · threshold {percentage}").format(percentage=mode.switch_point(self._settings.threshold)),
             style=palette.accent if self._adjusting else "",
         )
-        gates = []
-        if self._settings.threshold_5h is not None:
-            gates.append(
-                self.app.gettext("5h {percentage}%").format(
-                    percentage=pct_label(self._settings.threshold_5h)
-                )
-            )
-        if self._settings.threshold_7d is not None:
-            gates.append(
-                self.app.gettext("7d {percentage}%").format(
-                    percentage=pct_label(self._settings.threshold_7d)
-                )
-            )
-        for name, pct in parse_model_thresholds(self._settings.model_thresholds):
-            gates.append(f"{name} {pct_label(pct)}%")
-        if gates:
-            text.append(" · " + " ".join(gates))
+        weekly = self._settings.threshold_7d
+        if self.provider == "codex" and self._settings.codex_threshold is not None:
+            weekly = self._settings.codex_threshold  # Codex's own weekly gate
+        gates = (
+            ("5h", self._settings.threshold_5h), ("7d", weekly),
+            *parse_model_thresholds(self._settings.model_thresholds),
+        )
+        overrides = " ".join(f"{name} {mode.switch_point(pct)}" for name, pct in gates if pct is not None)
+        if overrides:
+            text.append(" · " + overrides)
         if self._settings.threshold != self._configured_threshold:
             text.append(self.app.gettext(" (session)"), style=palette.muted)
         text.append(
@@ -469,7 +459,7 @@ class AutoScreen(Screen):
             dry_run=dry_run,
         )
         self._engine = engine
-        self.run_worker(
+        self._engine_worker = self.run_worker(
             engine.run_loop,
             thread=True,
             group="engine",
@@ -496,9 +486,6 @@ class AutoScreen(Screen):
             return
         self._log_items.append(("event", event))
         self._write_log_item(("event", event))
-        if (event.kind == "error" and event.message == live_elsewhere_message(self.provider)
-                and self._engine is not None and not self._engine.dry_run):
-            self._restart_engine(dry_run=True)  # Lost the live lock race: watch only.
         if event.kind == "switch":
             self.app.request_refresh(self.provider)
 
@@ -517,7 +504,7 @@ class AutoScreen(Screen):
             log.write(Text(str(payload), style=palette.muted))
             return
         assert isinstance(payload, AutoSwitchEvent)
-        log.write(event_text(payload, palette=palette, mask=self.app.mask_accounts))
+        log.write(event_text(payload, palette=palette, mask=self.app.mask_accounts, mode=self.app.quota_display))
 
     def _repaint_log(self) -> None:
         if not self.is_mounted:
@@ -527,18 +514,16 @@ class AutoScreen(Screen):
         for item in self._log_items:
             self._write_log_item(item)
 
-    def _on_mask_change(self, _on: bool) -> None:
+    def _on_display_change(self) -> None:
         self._update_summary()
         self._on_snapshot(self.app.snapshots[self.provider])
         self._repaint_log()
 
     def action_toggle_live(self) -> None:
-        if self._engine is None:
+        if self._engine is None:  # stopped by an error: watch again first
+            self._start_engine(dry_run=True)
             return
         if self._engine.dry_run:
-            if self._live_elsewhere():
-                self._log_note(f"— {live_elsewhere_message(self.provider)} —")
-                return
             self.app.push_screen(
                 ConfirmModal(
                     self.app.gettext(
@@ -561,9 +546,21 @@ class AutoScreen(Screen):
             self._engine.stop()
         self._start_engine(dry_run=dry_run)
 
+    def on_worker_state_changed(self, event) -> None:
+        """An engine that ended in an error (another engine holds the
+        provider, say) no longer runs: the badge and log stop saying it does.
+        The app's own handler shows the error."""
+        if event.state is WorkerState.ERROR and event.worker is getattr(self, "_engine_worker", None):
+            self._engine = self._engine_worker = None
+            self._update_badge()
+            self._log_note(self.app.gettext("— engine stopped —"))
+
     def _update_badge(self) -> None:
         badge = self.query_one("#mode-badge", Static)
-        if self._engine is not None and not self._engine.dry_run:
+        if self._engine is None:
+            badge.update(self.app.gettext(" STOPPED "))
+            badge.set_classes("dry")
+        elif not self._engine.dry_run:
             badge.update(self.app.gettext(" LIVE "))
             badge.set_classes("live")
         else:
@@ -596,25 +593,26 @@ class AutoScreen(Screen):
             overrides = gate_thresholds(self._settings).overrides
         else:
             models = parse_model_names(self._settings.model) if self._settings else ()
-            overrides = {}
+            # The Codex engine's own gates, codexThreshold included.
+            overrides = _codex_gates(self._settings, self.provider) if self._settings else {}
         windows = (
             parse_window_selection(self._settings.windows)
             if self._settings
             else ("5h", "7d")
         )
+        # Claude's weekly caps, as the engine applies them (``_decision_usage``).
+        caps = weekly_cap_map(self._settings.weekly_caps) if claude else {}
         ranked: list[tuple[float, str]] = []  # (sort key: pct used, number)
         lines: dict[str, Text] = {}
         for acc in snap.accounts:
             if acc.number == active_number or not acc.switchable:
                 continue
             pct = binding_pct(
-                current_windows(acc.usage.last_good),
+                weekly_capped(current_windows(acc.usage.last_good), caps.get(str(acc.number))),
                 models,
                 windows,
                 gate_thresholds=overrides or None,
-                default_threshold=self._settings.threshold
-                if claude and overrides
-                else None,
+                default_threshold=self._settings.threshold if overrides else None,
             )
             entry = Text()
             entry.append(f"\n  {acc.number:>2}  ", style=palette.foreground)
@@ -631,12 +629,8 @@ class AutoScreen(Screen):
                 entry.append(self.app.gettext("  usage unknown"), style=palette.muted)
                 key = 999.0
             else:
-                entry.append(
-                    self.app.gettext("  {pct:3.0f}{percent} used").format(
-                        pct=pct, percent="%"
-                    ),
-                    style=palette.severity(pct),
-                )
+                mode = self.app.quota_display
+                entry.append("  " + mode.label(pct, width=3), style=palette.severity(pct))
                 key = pct
             # The engine skips disabled slots, so ranking one by headroom names
             # a target it will never take. Mark and sink it instead of hiding.

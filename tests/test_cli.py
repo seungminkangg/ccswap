@@ -934,6 +934,16 @@ class TestRunCommand:
         )
         assert "alias <num|email>" in result.stdout
 
+    def test_main_help_mentions_guard(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "ccswap", "--help"],
+            capture_output=True,
+            text=True,
+            env=_subprocess_env(),
+        )
+        assert "guard serve" in result.stdout
+        assert "guard status" in result.stdout
+
     def test_session_error_exits_cleanly(self, capsys):
         class FailingSessionManager:
             def __init__(self, switcher):
@@ -1378,6 +1388,9 @@ class TestAutoCommand:
 
             return type(self).tick_outcome or TickOutcome.NO_ACTION
 
+        def claim(self):
+            pass
+
         def run_loop(self):
             return 0
 
@@ -1548,6 +1561,40 @@ class TestAutoCommand:
         assert payload["event"] == "no-switch"
         _, agy_engines = self._run_with_agy(["--once", "--no-antigravity"], temp_home)
         assert agy_engines == []
+
+    @pytest.mark.parametrize(("flag", "saved", "expected", "label"), [
+        ("--remaining", "used", "12%", "left"),
+        ("--used", "remaining", "88%", "used"),
+    ])
+    def test_antigravity_loop_honors_quota_flag_and_live_labels(
+        self, temp_home, monkeypatch, capsys, flag, saved, expected, label
+    ):
+        from ccswap.autoswitch import PollEvent
+        from ccswap.paths import get_backup_root
+
+        root = get_backup_root()
+        set_setting(root, "ui.quotaDisplay", saved)
+        set_setting(root, "ui.quotaLabels", "none")
+
+        class AgyEngine(self.FakeEngine):
+            def run_loop(self):
+                event = PollEvent({"number": 1, "email": "agy@example.com"}, {"1": 12}, 90)
+                self.on_event(event)
+                set_setting(root, "ui.quotaLabels", "both")
+                self.on_event(event)
+                return 0
+
+        monkeypatch.setattr("ccswap.autoswitch.AutoSwitchEngine", self.FakeEngine)
+        monkeypatch.setattr("ccswap.agy_autoswitch.AgyAutoSwitchEngine", AgyEngine)
+        monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
+        monkeypatch.setattr(sys, "argv", ["ccswap", flag, "auto", "--antigravity"])
+        with pytest.raises(SystemExit) as exited:
+            cli.main()
+        assert exited.value.code == 0
+        lines = [line for line in capsys.readouterr().out.splitlines() if "Antigravity:" in line]
+        assert len(lines) == 2
+        assert f"(agy@example.com): {expected} (switch at" in lines[0]
+        assert f"(agy@example.com): {expected} {label} (switch at" in lines[1]
 
     def test_json_lines_stay_whole_with_both_engines_emitting(
         self, temp_home, monkeypatch
@@ -2389,7 +2436,7 @@ class TestRunAutoResolve:
             picked=("3", "x@y.com", 1, 31.0),
         )
         assert ("run", "3", [], True, None) in calls
-        assert "picked account 3 (x@y.com), 1 live session, 31% used" in capsys.readouterr().err
+        assert "picked account 3 (x@y.com), 1 live session, 31%\n" in capsys.readouterr().err
 
     def test_auto_pick_nothing_eligible_launches_default(self, tmp_path, monkeypatch, capsys):
         calls, _ = self._auto_pick_run(
@@ -2550,6 +2597,10 @@ class TestDisableEnableDispatch:
         switcher = self._run(["enable", "user@example.com"])
         switcher.set_account_disabled.assert_called_once_with("user@example.com", False)
 
+    def test_relogin_subcommand_forwards(self):
+        switcher = self._run(["relogin", "dev"])
+        switcher.relogin_account.assert_called_once_with("dev")
+
     def test_legacy_disable_flag_forwards(self):
         switcher = self._run(["--disable-account", "3"])
         switcher.set_account_disabled.assert_called_once_with("3", True)
@@ -2591,6 +2642,7 @@ class TestEmptyValueArguments:
             ["remove", ""],
             ["disable", ""],
             ["enable", ""],
+            ["relogin", ""],
             ["switch", ""],
             ["export", ""],
             ["import", ""],

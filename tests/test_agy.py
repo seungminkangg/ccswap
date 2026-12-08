@@ -52,7 +52,7 @@ def provider(monkeypatch, block_real_keychain):
     monkeypatch.setattr(agy.shutil, "which", lambda name: fake_binary)
 
     def usage(argv, **kwargs):
-        assert argv == [fake_binary, "-p", "/usage", "--output-format", "json"]
+        assert argv == [fake_binary, "usage", "--json"]
         return SimpleNamespace(returncode=0, stdout=json.dumps(quota()), stderr="")
 
     monkeypatch.setattr(agy.spawn, "run", usage)
@@ -217,11 +217,42 @@ def test_list_shows_cached_accounts_when_native_backend_conflicts(provider, monk
     assert all((a["usage"] or a.get("lastGoodUsage"))["scoped"] for a in payload["accounts"])
     out = capsys.readouterr().out
     if not json_output:
-        assert "switching stays blocked" in out and "one@example.com" in out and "% used" in out
+        assert "switching stays blocked" in out and "one@example.com" in out and ": 25%\n" in out
     assert before == (read_native(), fallback.read_bytes(),
                       {p.name: p.read_bytes() for p in provider.backup_dir.glob("*.json")})
     with pytest.raises(agy.AgyError, match="conflict"):
         provider.switch_to("1")
+
+
+def test_leftover_fallback_of_the_same_login_is_moved_aside(provider):
+    """agy writes the fallback file after one failed Keychain save and never removes it."""
+    two_accounts(provider)
+    fallback = Path.home() / agy._RELATIVE_AUTH
+    leftover = auth("two@example.com", token={
+        "access_token": "older-access", "refresh_token": "synthetic-refresh",
+        "expiry": "1999-01-01T00:00:00Z"})
+    provider._write(fallback, leftover)
+
+    provider.switch_to("1")
+
+    assert read_native()["id_token_email"] == "one@example.com"
+    assert not fallback.exists()
+    kept = provider.backup_dir / "stale-fallback.json"
+    assert json.loads(kept.read_text()) == leftover
+
+    provider.remove_account("2", assume_yes=True)  # its login goes with it
+    assert not kept.exists()
+
+
+def test_fallback_with_another_refresh_token_still_blocks(provider):
+    two_accounts(provider)
+    fallback = Path.home() / agy._RELATIVE_AUTH
+    provider._write(fallback, auth("two@example.com", token={
+        "access_token": "a", "refresh_token": "other-refresh"}))
+    with pytest.raises(agy.AgyError, match="conflict"):
+        provider.switch_to("1")
+    assert fallback.exists()
+    assert read_native()["id_token_email"] == "two@example.com"
 
 
 def test_combined_list_json_keeps_the_conflict_warning(provider):
@@ -443,12 +474,81 @@ def test_usage_resolves_relative_path_before_changing_directory(provider, monkey
     assert len(result["scoped"]) == 5
 
 
+def test_unknown_window_is_kept_and_cached(provider):
+    document = quota()
+    document["command"]["data"]["groups"][0]["buckets"][0]["window"] = "daily"
+    windows = agy.parse_usage(document)["scoped"]
+    assert len(windows) == 5 and windows[0]["window"] == "daily"
+    native(auth())
+    provider.add_account()
+    provider._write(provider.backup_dir / "usage-1.json", {"lastGood": {"scoped": windows}})
+    provider.accounts_snapshot(fetch=set())  # cache validation accepts it
+
+
+@pytest.mark.parametrize("bad", ["", None, 5])
+def test_malformed_window_is_rejected(bad):
+    document = quota()
+    document["command"]["data"]["groups"][0]["buckets"][0]["window"] = bad
+    with pytest.raises(agy.AgyError, match="quota"):
+        agy.parse_usage(document)
+
+
+def test_old_cli_without_usage_subcommand_falls_back_to_print_mode(provider, monkeypatch):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv[1:], kwargs["timeout"]))
+        if argv[1] == "usage":
+            return SimpleNamespace(returncode=2, stdout="", stderr='error: unexpected argument "usage"\n')
+        return SimpleNamespace(returncode=0, stdout=json.dumps(quota()), stderr="")
+
+    monkeypatch.setattr(agy.spawn, "run", run)
+    native(auth())
+    provider.add_account()
+    assert len(provider.accounts_snapshot().accounts[0].usage.last_good["scoped"]) == 5
+    assert [argv for argv, _ in calls] == [["usage", "--json"], ["-p", "/usage", "--output-format", "json"]]
+    assert calls[1][1] <= calls[0][1]
+
+
+def test_other_usage_failure_does_not_fall_back(provider, monkeypatch):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv[1:])
+        return SimpleNamespace(returncode=1, stdout="", stderr="please sign in")
+
+    monkeypatch.setattr(agy.spawn, "run", run)
+    native(auth())
+    provider.add_account()
+    assert provider.accounts_snapshot().accounts[0].usage.last_error == "Antigravity usage command failed"
+    assert calls == [["usage", "--json"]]
+
+
 @pytest.mark.parametrize("bad", [True, -0.1, 1.01, float("nan"), "0.5", None])
 def test_malformed_quota_fraction_is_rejected(bad):
     document = quota()
     document["command"]["data"]["groups"][0]["buckets"][0]["remaining_fraction"] = bad
     with pytest.raises(agy.AgyError, match="quota"):
         agy.parse_usage(document)
+
+
+def test_list_json_row_gives_unknown_window_no_length_or_weekly_pace(provider, monkeypatch, capsys, provider_factory):
+    document = quota()
+    document["command"]["data"]["groups"][0]["buckets"][0].update(window="daily", remaining_fraction=0.1)
+    monkeypatch.setattr(agy.spawn, "run", lambda argv, **kw: SimpleNamespace(
+        returncode=0, stdout=json.dumps(document), stderr=""))
+    native(auth())
+    provider.add_account()
+    capsys.readouterr()
+    provider_factory("agy", lambda debug=False: provider)
+    cli._provider_command(providers.get("agy"), ["list", "--json"])
+    row = json.loads(capsys.readouterr().out)["accounts"][0]
+    daily = next(w for w in row["windows"] if w["id"].endswith("/daily"))
+    assert daily["durationS"] is None and "aheadOfPace" not in daily and "expectedPct" not in daily
+    weekly = next(w for w in row["windows"] if w["id"] == "Claude and GPT models/Claude and GPT models-weekly/weekly")
+    assert weekly["durationS"] == 7 * 24 * 3600
+    scoped = next(w for w in row["usage"]["scoped"] if w["window"] == "daily")
+    assert "aheadOfPace" not in scoped and "expectedPct" not in scoped
 
 
 def test_cli_json_includes_usage_and_safe_error_envelope(provider, monkeypatch, capsys, provider_factory):
@@ -1791,3 +1891,97 @@ def test_standby_survives_the_capture_every_switch_performs(provider):
 def test_standby_unset_requires_an_account():
     with pytest.raises(SystemExit):
         cli._provider_command(providers.get("agy"), ["standby", "--unset"])
+
+
+def test_reap_orphan_tempdirs_removes_stale_updater_dirs_and_preserves_protected(provider):
+    two_accounts(provider)
+    stale_orphan = provider.backup_dir / "ccswap-agy-stale1"
+    (stale_orphan / ".gemini/antigravity-cli/updater").mkdir(parents=True)
+    status_file = stale_orphan / ".gemini/antigravity-cli/updater/update_status.json"
+    status_file.write_text('{"success": true}')
+    old = time.time() - 600
+    for p in (status_file, status_file.parent, stale_orphan / ".gemini/antigravity-cli", stale_orphan / ".gemini", stale_orphan):
+        os.utime(p, (old, old))
+
+    fresh_orphan = provider.backup_dir / "ccswap-agy-fresh1"
+    (fresh_orphan / ".gemini/antigravity-cli/updater").mkdir(parents=True)
+
+    def age_tree(root):
+        # Every entry is past the grace period, so only the guard under test
+        # can keep the tree.
+        for path in sorted(root.rglob("*"), reverse=True):
+            os.utime(path, (old, old))
+        os.utime(root, (old, old))
+
+    with_token = provider.backup_dir / "ccswap-agy-withtoken"
+    (with_token / agy._RELATIVE_AUTH).parent.mkdir(parents=True)
+    (with_token / agy._RELATIVE_AUTH).write_text("{}")
+    age_tree(with_token)
+
+    recovery_dir = provider.backup_dir / "ccswap-agy-recovery"
+    (recovery_dir / ".gemini/antigravity-cli/updater").mkdir(parents=True)
+    age_tree(recovery_dir)
+    provider._write(
+        provider.backup_dir / "usage-1.json",
+        {
+            "lastGood": None,
+            "fetchedAt": None,
+            "attemptedAt": None,
+            "error": None,
+            "recovery": {
+                "kind": "refresh-persistence",
+                "path": str((recovery_dir / agy._RELATIVE_AUTH).absolute()),
+            },
+        },
+    )
+
+    with provider._lock():
+        removed = provider._reap_orphan_tempdirs()
+
+    assert removed == 1
+    assert not stale_orphan.exists()
+    assert fresh_orphan.exists()
+    assert with_token.exists()
+    assert recovery_dir.exists()
+
+
+def test_reap_orphan_tempdirs_aborts_when_usage_file_unreadable(provider):
+    two_accounts(provider)
+    stale_orphan = provider.backup_dir / "ccswap-agy-stale2"
+    stale_orphan.mkdir()
+    old = time.time() - 600
+    os.utime(stale_orphan, (old, old))
+    (provider.backup_dir / "usage-1.json").write_text("{not valid json")
+
+    with provider._lock():
+        removed = provider._reap_orphan_tempdirs()
+
+    assert removed == 0
+    assert stale_orphan.exists()
+
+
+def test_reap_orphan_tempdirs_leaves_symlinks_and_plain_files(provider, tmp_path, monkeypatch):
+    two_accounts(provider)
+    # rmtree itself refuses symlinks, so record calls: the reaper must not even try.
+    removed_paths: list = []
+    monkeypatch.setattr(agy.shutil, "rmtree", lambda path, *a, **k: removed_paths.append(path))
+    old = time.time() - 600
+    target = tmp_path / "outside-target"
+    (target / "keep").mkdir(parents=True)
+    # Age the whole target tree so the symlink guard, not the age check, keeps it.
+    os.utime(target / "keep", (old, old))
+    os.utime(target, (old, old))
+    link = provider.backup_dir / "ccswap-agy-link"
+    link.symlink_to(target, target_is_directory=True)
+    plain = provider.backup_dir / "ccswap-agy-plainfile"
+    plain.write_text("not a dir")
+    os.utime(plain, (old, old))
+
+    with provider._lock():
+        removed = provider._reap_orphan_tempdirs()
+
+    assert removed == 0
+    assert link.is_symlink()
+    assert (target / "keep").is_dir()
+    assert plain.read_text() == "not a dir"
+    assert removed_paths == []

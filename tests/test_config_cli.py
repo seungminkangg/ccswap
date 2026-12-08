@@ -63,14 +63,17 @@ class TestConfigList:
             "autoswitch.windows",
             "autoswitch.threshold5h",
             "autoswitch.threshold7d",
-            "autoswitch.modelThresholds",
-            "autoswitch.creditFallback",
-            "autoswitch.weeklyCaps",
             "autoswitch.codexThreshold",
+            "autoswitch.modelThresholds",
+            "autoswitch.weeklyCaps",
             "autoswitch.antigravity",
             "autoswitch.antigravityWarmup",
             "autoswitch.homeAccount",
+            "autoswitch.creditFallback",
+            "autoswitch.creditFallbackAllowUnlimited",
             "ui.theme",
+            "ui.quotaDisplay",
+            "ui.quotaLabels",
             "ui.orgTag",
             "ui.view",
             "ui.mask",
@@ -80,13 +83,18 @@ class TestConfigList:
             "claude.mod",
             "run.shareHistory",
             "run.autoPick",
+            "notify.spendStepUsd",
+            "guard.port",
+            "guard.blockExtraUsage",
+            "guard.blockThreshold",
             "updates.check",
             "usage.headerProbe",
             "usage.fableProbe",
             "usage.requestLog",
+            "usage.resetGrants",
         ):
             assert key in out
-        assert out.count("(default)") == 54
+        assert out.count("(default)") == 62
 
     def test_set_key_not_marked_default(self, temp_home, capsys):
         _run(["set", "autoswitch.cooldownSeconds", "600"], capsys)
@@ -113,11 +121,13 @@ class TestConfigList:
         assert payload["schemaVersion"] == 1
         assert payload["path"].endswith("settings.json")
         by_key = {entry["key"]: entry for entry in payload["settings"]}
-        assert len(by_key) == 54
+        assert len(by_key) == 62
         assert by_key["autoswitch.warmupFiveHour"]["value"] is False
         assert by_key["autoswitch.codexWarmup"]["value"] is False
         assert by_key["ui.starPrompt"]["value"] is True
         assert by_key["ui.starPrompt"]["isSet"] is False
+        assert by_key["ui.quotaDisplay"]["value"] == "used"
+        assert by_key["ui.quotaLabels"]["value"] == "left"
         assert by_key["ui.mask"]["value"] is False
         assert by_key["ui.mask"]["isSet"] is False
         assert by_key["claude.statusline"]["value"] is False
@@ -190,6 +200,19 @@ class TestConfigList:
 
 
 class TestConfigSetGet:
+    @pytest.mark.parametrize("old_choice", ["both", "none"])
+    def test_old_combined_choice_keeps_its_labels_when_saving_direction(self, temp_home, capsys, old_choice):
+        base = _settings_file(capsys)
+        base.parent.mkdir(parents=True, exist_ok=True)
+        base.write_text(json.dumps({"ui": {"quotaDisplay": "remaining"}}))
+        local = base.with_name("settings.local.json")
+        local.write_text(json.dumps({"ui": {"quotaDisplay": old_choice}}))
+        assert _run(["get", "ui.quotaDisplay"], capsys)[1].strip() == "remaining"
+        assert _run(["get", "ui.quotaLabels"], capsys)[1].strip() == old_choice
+        assert json.loads(local.read_text())["ui"] == {"quotaDisplay": old_choice}
+        assert _run(["set", "ui.quotaDisplay", "used"], capsys)[0] == 0
+        assert json.loads(local.read_text())["ui"] == {"quotaDisplay": "used", "quotaLabels": old_choice}
+
     def test_set_then_get(self, temp_home, capsys):
         code, out, _ = _run(["set", "autoswitch.threshold", "80"], capsys)
         assert code == 0
@@ -423,6 +446,9 @@ class TestConfigMisc:
                          state_path=None, clock=None):
                 captured["settings"] = settings
 
+            def claim(self):
+                pass
+
             def tick(self):
                 from ccswap.autoswitch import TickOutcome
 
@@ -477,6 +503,9 @@ class TestWeeklyThresholdConfig:
                          state_path=None, clock=None):
                 captured["settings"] = settings
 
+            def claim(self):
+                pass
+
             def tick(self):
                 from ccswap.autoswitch import TickOutcome
 
@@ -509,6 +538,31 @@ class TestHomeAccount:
         assert code == 0
         raw = json.loads(_settings_file(capsys).read_text())
         assert raw["autoswitch"]["homeAccount"] == "you@work.com|org-1"
+
+
+class TestCreditFallback:
+    def test_unknown_account_is_rejected_and_not_stored(self, temp_home, capsys):
+        code, _, _ = _run(["set", "autoswitch.creditFallback", "nobody@example.com"], capsys)
+        assert code != 0
+        code, out, _ = _run(["get", "autoswitch.creditFallback"], capsys)
+        assert out.strip() == "(none)"
+
+    @pytest.mark.parametrize("value", ["3", "you@work.com"])
+    def test_number_or_email_is_stored_as_email_and_org(self, temp_home, capsys, value):
+        from ccswap.switcher import ClaudeAccountSwitcher
+
+        with patch.object(
+            ClaudeAccountSwitcher, "resolve_account",
+            return_value=("3", "you@work.com", "org-1"),
+        ):
+            code, _, _ = _run(["set", "autoswitch.creditFallback", value], capsys)
+        assert code == 0
+        raw = json.loads(_settings_file(capsys).read_text())
+        assert raw["autoswitch"]["creditFallback"] == "you@work.com|org-1"
+        code, _, _ = _run(["unset", "autoswitch.creditFallback"], capsys)
+        assert code == 0
+        code, out, _ = _run(["get", "autoswitch.creditFallback"], capsys)
+        assert out.strip() == "(none)"
 
 
 class TestSettingsCache:

@@ -28,13 +28,21 @@ Or ccswap auto-picks by remaining quota — `ccswap switch --strategy best` (mos
 
 ## Refresh expired tokens
 
-If an account's token expires, log back into Claude Code with that account and re-run:
+If a saved account's login expires, renew it without switching to it:
+
+```bash
+ccswap relogin 2      # NUM, EMAIL or alias
+```
+
+`relogin` runs `claude auth login --email <the account's email>` in a temporary Claude profile, so the browser sign-in never touches the live login. ccswap saves the new login to the slot only when it is the same email and organization. It also asks Anthropic whose token it is, and refuses one that belongs to another account; if that lookup can't be reached, it saves anyway and says so. A refused login leaves the slot unchanged, and so does a switch to that account during the sign-in. The temporary profile and its Keychain entry are deleted afterwards. If the terminal is closed during the sign-in, `ccswap purge` removes what is left. A `ccswap run` session for that account picks up the new login when it next starts.
+
+The active account is refused, because its login belongs to Claude Code. For that one, run `/login` in Claude Code as the account, then:
 
 ```bash
 ccswap add
 ```
 
-This will update the stored credentials without creating a duplicate.
+This updates the stored credentials without creating a duplicate.
 
 ## Add an account from a raw token or API key
 
@@ -98,6 +106,7 @@ ccswap status                    # Show current account
 ccswap add --slot 3              # Add account to a specific slot (prompts before overwrite)
 ccswap add --alias dev           # Add account and give it a short alias
 ccswap remove 2                  # Remove an account
+ccswap relogin 2                 # Renew a saved account's login without switching
 ccswap disable 2                 # Hold an account out of auto-rotation (keeps its login)
 ccswap enable 2                  # Return a disabled account to rotation
 ccswap standby 3                 # Use account 3 only when no regular account qualifies
@@ -119,6 +128,22 @@ ccswap purge                     # Remove all ccswap data
 
 `ccswap codex redeem-reset NUM|EMAIL [--yes] [--json]` explicitly redeems one
 banked reset for a saved ChatGPT account (see [Codex](codex.md)).
+
+**Claude banked resets.** `ccswap config set usage.resetGrants true` adds each
+Claude account's banked limit resets to `list`, the dashboard and the menu bar:
+how many it holds and when the earliest one expires. The usage endpoint reports
+them only to Claude Code, so that request names the installed Claude Code version
+(`claude --version`) as its client. Each account asks at most once every 6 hours,
+or sooner once the earliest reset it reported has expired, and the readings in
+between keep the last answer. A failed ask also waits 6 hours, in every ccswap
+process on the machine (`reset-asks.json` in the backup directory records them). Without `claude` on the PATH nothing is asked or
+shown. Setup-token accounts never show them, since the usage endpoint does not
+answer those. It is off by default because ccswap otherwise identifies as itself.
+ccswap only shows these resets; use one from Claude Code.
+
+**More from the usage endpoint.** `ccswap list` also shows four things the endpoint reports. A `$$` row says why extra usage is off, such as `off   (out of credits)`. A `(!)` on the `$$` row means the spend limit is reached. The row for the limit that binds now ends in `binding`, and a per-model row ends in `max 50% of 7d` when that model may use only that much of the weekly limit. An `Early` row appears for 24 hours when a window reset well before its due time. These fields are also in `list --json`, see [json.md](json.md).
+
+**Use plan.** `ccswap list` ends each account's usage rows with a `use` row that turns "burn the account whose weekly limit resets soonest, switch only to one with headroom in both windows" into one label. `now   7d resets soonest` marks the account to use now: both its windows are under the auto-switch thresholds (`autoswitch.threshold` and friends, 90% by default) and its weekly limit resets first, so what it leaves unused is lost soonest. When no account has a known weekly reset it reads `now   most headroom`. Standby accounts are never picked, and ties go to the active account. `after 14:30   5h at 95%` means the 5h window is at or past its threshold and frees up at that time; `after 14:30   limit reached` is a refused setup-token probe. With both, the later time wins. The thresholds, watched models, weekly caps and `autoswitch.windows` are the ones `ccswap auto` uses, and apply only to the windows it watches; a window at a real 100% blocks or waits whatever `autoswitch.windows` says. With several full windows, `until` is the last reset. `blocked until Dec 9 08:00   7d full` means the weekly limit is full until that reset, or the account's `autoswitch.weeklyCaps` cap is reached; a model you watch with `autoswitch.model` shows its name instead, such as `Fable full`. `~35% of 7d unused at reset Dec 9 08:00` means the account has room but is not the one to use now, and at its pace about that much of the week will go unused. `later` is any other account with room, including one whose weekly window is past its threshold but not full. Disabled accounts, and accounts without a fresh reading, show no `use` row. A window whose reset has passed counts as not full. The same label is in `list --json` as `usePlan`, see [json.md](json.md).
 
 ### Usage history
 

@@ -1,6 +1,6 @@
 [project]
 name = "ccswap"
-version = "1.3.0"
+version = "1.5.0"
 description = "Multi-account and usage manager for Claude Code and OpenAI Codex"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -56,6 +56,7 @@ classifiers = [
 [project.optional-dependencies]
 menubar = [
     "pyobjc-framework-Cocoa>=12",
+    "pyobjc-framework-ServiceManagement>=12",
     "pyobjc-framework-WebKit>=12",
     "rumps>=0.4.0",  # classic text menu only
 ]

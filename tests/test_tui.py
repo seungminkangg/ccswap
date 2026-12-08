@@ -247,6 +247,7 @@ class FakeSwitcher:
         models: tuple[str, ...],
         account_windows: tuple[str, ...] = ("5h", "7d"),
         gate_thresholds: dict | None = None,
+        weekly_caps: str | None = None,
     ) -> None:
         self._poll_inputs_override = (threshold, models, account_windows)
         self._poll_gate_overrides = gate_thresholds
@@ -488,7 +489,7 @@ class TestFormatting:
         )
         full = card(make_account(1, active=True, entry=entry), 80).plain
         assert "token expired — refresh deferred this pass; retries automatically" in full
-        assert "last seen 53% used" in full
+        assert "last seen 53% ·" in full
 
         no_history = card(
             make_account(1, entry=UsageEntry(sentinel=USAGE_TOKEN_EXPIRED)), 80
@@ -603,6 +604,23 @@ class TestSnapshotSource:
         source.take()
         source.take(full=True)
         assert fake.fetch_sets == [None, None, None]
+
+    def test_a_restored_older_reading_re_ranks_the_use_plans(self, tmp_path):
+        newer = make_account(1, active=True, entry=make_usage_at(200.0))
+        older = dataclasses.replace(
+            make_account(1, active=True, entry=make_usage_at(100.0)),
+            use_plan={"state": "use-now", "until": None, "unused_pct": None, "why": None},
+        )
+        fake, source = self._source(tmp_path, [newer])
+        ranked = []
+        fake.snapshot_use_plans = lambda accounts: ranked.append(accounts) or {
+            "1": {"state": "waiting", "until": None, "unused_pct": None, "why": "5h at 95%"}}
+        source.take()
+        assert ranked == []  # nothing replaced, the snapshot's own plans stand
+        fake._accounts = [older]
+        acc = source.take().accounts[0]
+        assert acc.usage.fetched_at == 200.0 and acc.use_plan["state"] == "waiting"
+        assert ranked and ranked[0][0].usage.fetched_at == 200.0
 
     def test_store_only_never_fetches(self, tmp_path):
         fake, source = self._source(tmp_path)
@@ -1572,7 +1590,8 @@ class TestDashboard:
                 claude_current,
                 accounts=(
                     dataclasses.replace(
-                        claude_current.accounts[0], usage=make_usage_at(300.0, pct=33.0)
+                        claude_current.accounts[0], usage=make_usage_at(300.0, pct=33.0),
+                        use_plan={"state": "use-now", "until": None, "unused_pct": None, "why": None},
                     ),
                 ),
             )
@@ -1590,6 +1609,8 @@ class TestDashboard:
                 300.0,
                 200.0,
             )
+            # The use plan was computed on the merged usage, so it comes along.
+            assert claude_row.use_plan["state"] == "use-now"
             assert (
                 claude_row.org_uuid,
                 claude_row.org_name,
@@ -2398,6 +2419,28 @@ class TestAutoScreen:
 
             assert len(app.screen.query_one("#event-log", RichLog).lines) > 0
 
+    async def test_an_engine_refused_by_another_shows_stopped(
+        self, tmp_path, fake_engine, monkeypatch
+    ):
+        from ccswap.exceptions import LockError
+
+        def refuse(self):
+            raise LockError("Another Claude auto-switch is already running (process 7).")
+
+        monkeypatch.setattr(fake_engine, "run_loop", refuse)
+        app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            assert app.screen._engine is None
+            assert "STOPPED" in str(app.screen.query_one("#mode-badge").render())
+            # `l` watches again in dry run (and the engine is refused again here).
+            before = len(fake_engine.instances)
+            await pilot.press("l")
+            await settle(pilot)
+            assert len(fake_engine.instances) == before + 1
+            assert fake_engine.instances[-1].dry_run is True
+
     async def test_auto_view_store_only_is_scoped(self, tmp_path, fake_engine):
         claude = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path
@@ -2673,6 +2716,28 @@ class TestAutoScreen:
             saved = _json.loads((tmp_path / "settings.json").read_text())
             assert "threshold" not in saved["autoswitch"]
 
+    async def test_codex_summary_shows_codex_threshold_once_set(
+        self, tmp_path, fake_engine
+    ):
+        import json as _json
+
+        from textual.widgets import Static
+
+        (tmp_path / "settings.json").write_text(_json.dumps({
+            "schemaVersion": 1,
+            "autoswitch": {"threshold7d": 98, "codexThreshold": 80},
+        }))
+        claude = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        codex = FakeSwitcher([make_account(7, active=True)], tmp_path)
+        app = make_app(claude, codex)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "auto")
+            await menu_select(pilot, "auto:codex")
+            await pilot.pause()
+            summary = app.screen.query_one("#auto-summary", Static).render().plain
+            assert "7d 80%" in summary and "98" not in summary
+
     async def test_candidates_ranked_by_headroom(self, tmp_path, fake_engine):
         fake = FakeSwitcher(
             [
@@ -2692,6 +2757,59 @@ class TestAutoScreen:
             assert plain.index("user3@example.com") < plain.index(
                 "user2@example.com"
             )
+
+    async def test_candidates_apply_weekly_caps(self, tmp_path, fake_engine):
+        import json as _json
+
+        (tmp_path / "settings.json").write_text(_json.dumps({
+            "schemaVersion": 1, "autoswitch": {"weeklyCaps": "3=10"},
+        }))
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True, entry=make_entry(91.0, 20.0)),
+                make_account(2, entry=make_entry(40.0, 10.0)),
+                make_account(3, entry=make_entry(15.0, 9.0)),  # 9 of 10: 90%
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            assert plain.index("user2@example.com") < plain.index("user3@example.com")
+
+    async def test_codex_candidates_follow_the_codex_weekly_gate(self, tmp_path, fake_engine):
+        import json as _json
+
+        from textual.widgets import Static
+
+        (tmp_path / "settings.json").write_text(_json.dumps({
+            "schemaVersion": 1, "autoswitch": {"threshold": 90, "codexThreshold": 80},
+        }))
+
+        def codex_entry(pct5: float, weekly: float) -> UsageEntry:
+            return UsageEntry(
+                last_good={"five_hour": {"pct": pct5}, "weekly": {"pct": weekly}},
+                fetched_at=time.time() - 5, age_s=5.0,
+            )
+
+        claude = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        codex = FakeSwitcher([
+            make_account(7, active=True, entry=codex_entry(95, 50)),
+            make_account(8, entry=codex_entry(10, 75)),  # 5 points under its 80% gate
+            make_account(9, entry=codex_entry(80, 10)),  # 10 points under the 90% gate
+        ], tmp_path)
+        app = make_app(claude, codex)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "auto")
+            await menu_select(pilot, "auto:codex")
+            await settle(pilot)
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            assert plain.index("user9@example.com") < plain.index("user8@example.com")
 
     async def test_candidates_demote_and_mark_disabled_accounts(
         self, tmp_path, fake_engine
@@ -3092,6 +3210,7 @@ class TestSettingsScreen:
             ("setting:view", "ui.view", "claude", "right"),
             ("setting:view", "ui.view", "agy", "left"),
             ("setting:mask", "ui.mask", "on", "enter"),
+            ("setting:quota", "ui.quotaDisplay", "remaining", "enter"),
             ("setting:threshold", "autoswitch.threshold", "95.0", "enter"),
             ("setting:threshold", "autoswitch.threshold", "85.0", "left"),
             ("setting:threshold5h", "autoswitch.threshold5h", "40.0", "enter"),

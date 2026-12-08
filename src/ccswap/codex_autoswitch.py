@@ -29,8 +29,7 @@ from ccswap.autoswitch import (
     TickOutcome,
     WarmupEvent,
     binding_pct,
-    acquire_live_lock,
-    live_elsewhere_message,
+    hold_engine_lock,
 )
 from ccswap.codex import CodexAccountSwitcher, _codex_restart_hint
 from ccswap.locking import FileLock
@@ -50,15 +49,16 @@ def _ref(number: str, email: str) -> dict:
     return {"number": int(number), "email": email}
 
 
-def _codex_gates(settings: AutoSwitchSettings) -> dict[str, float]:
-    if settings.codex_threshold is not None:
-        return {"5h": settings.codex_threshold, "weekly": settings.codex_threshold}
+def _codex_gates(settings: AutoSwitchSettings, provider: str = "codex") -> dict[str, float]:
     # Claude's 7d gate maps to Codex Weekly; model gates do not apply to Codex.
-    return {
+    gates = {
         ("weekly" if label == "7d" else label): pct
         for label, pct in gate_thresholds(settings).overrides.items()
         if label in ("5h", "7d")
     }
+    if provider == "codex" and settings.codex_threshold is not None:
+        gates["weekly"] = float(settings.codex_threshold)
+    return gates
 
 
 def _weekly_reset(usage: dict | None, now: float) -> float | None:
@@ -155,6 +155,26 @@ class CodexAutoSwitchEngine:
     ) -> list[tuple[str, float, str | None]]:
         del now
         return oauth.relevant_windows(usage)
+
+    def _earliest_recovery(self, readings: list[dict | None], now: float) -> str | None:
+        """When the first exhausted account is usable again, as ISO UTC.
+
+        An account is usable once the last of its windows at 100% resets. An
+        exhausted window with no future reset time makes the answer unknown.
+        """
+        earliest: float | None = None
+        for usage in readings:
+            blocked = [parse_reset_ts(resets_at)
+                       for _, pct, resets_at in self._gate_windows(usage, now) if pct >= 100.0]
+            if not blocked:
+                continue
+            if any(ts is None or ts <= now for ts in blocked):
+                return None
+            usable_at = max(blocked)
+            earliest = usable_at if earliest is None else min(earliest, usable_at)
+        if earliest is None:
+            return None
+        return datetime.fromtimestamp(earliest, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
     def _restart_hint(self) -> str:
         return _codex_restart_hint()
@@ -258,7 +278,7 @@ class CodexAutoSwitchEngine:
                 )
             )
             return TickOutcome.NO_ACTION
-        overrides = _codex_gates(self.settings)
+        overrides = _codex_gates(self.settings, self.PROVIDER)
         policy = {
             number: self._binding_pct(value, now, overrides)
             for number, value in usage.items()
@@ -361,10 +381,8 @@ class CodexAutoSwitchEngine:
                 candidate_headroom is not None and candidate_headroom <= 0
                 for candidate_headroom in (headroom[account.number] for account in candidates)
             ):
-                known = [ts for ts in resets.values() if ts is not None]
-                self._emit(AllExhaustedEvent(earliest_reset_at=(
-                    datetime.fromtimestamp(min(known), timezone.utc)
-                    .isoformat().replace("+00:00", "Z") if known else None
+                self._emit(AllExhaustedEvent(earliest_reset_at=self._earliest_recovery(
+                    [usage[current], *(usage[account.number] for account in candidates)], now,
                 )))
             else:
                 self._emit(NoSwitchEvent(reason="no-qualifying-candidate"))
@@ -380,7 +398,7 @@ class CodexAutoSwitchEngine:
         overrides: dict[str, float],
         now: float,
     ) -> TickOutcome:
-        detail = f"{100.0 - active_headroom:.0f}% < {self.settings.threshold:.0f}%"
+        label, pct, threshold = "", 100.0 - active_headroom, self.settings.threshold
         if overrides:
             label, pct, _ = min(
                 self._gate_windows(usage, now),
@@ -389,8 +407,7 @@ class CodexAutoSwitchEngine:
                 ),
             )
             threshold = overrides.get(label.lower(), self.settings.threshold)
-            detail = f"{label} {pct:.0f}% < {threshold:.0f}%"
-        self._emit(NoSwitchEvent(reason="below-threshold", detail=detail))
+        self._emit(NoSwitchEvent.below_threshold(label, pct, threshold, number_format=".0f"))
         return TickOutcome.NO_ACTION
 
     def _perform(
@@ -493,16 +510,15 @@ class CodexAutoSwitchEngine:
         """TUI gate or strategy edit."""
         self.settings = settings
 
+    _engine_lock: FileLock | None = None
+
+    def claim(self) -> None:
+        """See :meth:`AutoSwitchEngine.claim`."""
+        if self._engine_lock is None:
+            self._engine_lock = hold_engine_lock(self._settings_root(), self.PROVIDER, self.dry_run)
+
     def run_loop(self) -> int:
-        lock = None
-        if not self.dry_run:
-            lock = acquire_live_lock(self.switcher.backup_dir, "codex", self._stop)
-            if lock is None:
-                if self._stop.is_set():
-                    return 0
-                self._emit(ErrorEvent(message=live_elsewhere_message("codex"),
-                                      transient=False))
-                return 1
+        self.claim()
         try:
             # Never clear _stop: a stop() before the thread gets here must stick
             # (engines are single-use, as in AutoSwitchEngine).
@@ -515,5 +531,6 @@ class CodexAutoSwitchEngine:
                 self.tick()
                 self._wake.wait(self.settings.interval_seconds)
         finally:
-            if lock is not None:
-                lock.release()
+            if self._engine_lock is not None:
+                self._engine_lock.release()
+                self._engine_lock = None

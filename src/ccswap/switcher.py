@@ -12,6 +12,8 @@ import shutil
 import threading
 import sys
 import time
+from datetime import datetime, timezone
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from stat import S_ISDIR
@@ -27,7 +29,7 @@ from ccswap.exceptions import (
     SwitchError,
     ValidationError,
 )
-from ccswap import oauth, pace, subscription
+from ccswap import oauth, pace, subscription, use_plan
 from ccswap.claude_locks import claude_config_lock, claude_credentials_lock
 from ccswap.json_output import (
     SCHEMA_VERSION,
@@ -96,6 +98,7 @@ from ccswap.paths import (
 )
 from ccswap.process_detection import get_running_instances
 from ccswap import poll_policy
+from ccswap.quota_display import QuotaDisplay
 from ccswap.settings import (
     UsageSettings,
     effective_model_names,
@@ -106,6 +109,7 @@ from ccswap.settings import (
     load_usage_settings,
     parse_window_selection,
     settings_stamp,
+    weekly_cap_map,
 )
 from ccswap.usage_store import (
     FetchRecord,
@@ -167,7 +171,7 @@ def _passed_reset_body(window: dict) -> str:
     return f"   ?   {'reset':<6} {clock}"
 
 
-def _usage_rows(usage: dict, fetched_at: float | None = None) -> list[tuple[str, str]]:
+def _usage_rows(usage: dict, fetched_at: float | None = None, mode: QuotaDisplay = QuotaDisplay()) -> list[tuple[str, str]]:
     """(label, body) rows for one usage measurement, unpadded.
 
     Shared by ``_format_usage_lines`` (pads and joins these alone) and
@@ -178,13 +182,30 @@ def _usage_rows(usage: dict, fetched_at: float | None = None) -> list[tuple[str,
     spend = usage.get("spend")
     if spend:
         used = spend["used"]
-        limit = spend["limit"]
-        pct = spend["pct"]
+        limit = spend.get("limit")
+        pct = spend.get("pct")
         cell = oauth.fresh_reset_strings(spend)
-        if cell:
+        if limit is None or pct is None:
+            if cell:
+                rows.append(("$$", f"  -    resets {cell[1]:<12}  ${used:,.2f} (unlimited)"))
+            else:
+                rows.append(("$$", f"  -    ${used:,.2f} (unlimited)"))
+        elif cell:
             rows.append(("$$", f"{pct:>3.0f}%   resets {cell[1]:<12}  ${used:,.2f} / ${limit:,.2f}"))
         else:
             rows.append(("$$", f"{pct:>3.0f}%   ${used:,.2f} / ${limit:,.2f}"))
+        if spend.get("limit_reached"):
+            label, body = rows[-1]
+            rows[-1] = (label, body + "  (!)")
+    elif isinstance(usage.get("spend_off"), dict):
+        off = usage["spend_off"]
+        if off.get("user_disabled"):
+            why = "   (turned off)"
+        elif off.get("reason"):
+            why = f"   ({str(off['reason']).replace('_', ' ')})"
+        else:
+            why = ""
+        rows.append(("$$", f"off{why}"))
     for label, w in (
         ("5h", usage.get("five_hour")),
         ("7d", usage.get("seven_day")),
@@ -197,7 +218,7 @@ def _usage_rows(usage: dict, fetched_at: float | None = None) -> list[tuple[str,
             # Pace only applies to weekly windows, never 5h (issue #125).
             marker = _pace_marker(w, fetched_at) if label != "5h" else ""
             # ``pct`` None (utilization unavailable) renders as ``?``, never 0%.
-            pct = f"{w['pct']:>3.0f}%" if isinstance(w.get("pct"), (int, float)) else "   ?"
+            pct = mode.label(w.get("pct"), width=3)
             cell = oauth.fresh_reset_strings(w)
             if cell:
                 countdown, clock = cell
@@ -224,18 +245,28 @@ def _usage_rows(usage: dict, fetched_at: float | None = None) -> list[tuple[str,
         # Per-model weekly limits (e.g. Fable). Flag ones at/over the limit so a
         # maxed model — the usual reason to switch — stands out.
         marker = "  (!)" if w["pct"] >= 100 else _pace_marker(w, fetched_at)
+        if "share" in w:
+            marker += f"  max {w['share']:.0f}% of 7d"
         cell = oauth.fresh_reset_strings(w)
         if cell:
             countdown, clock = cell
-            rows.append((w["name"], f"{w['pct']:>3.0f}%   resets {clock:<12}  in {countdown}{marker}"))
+            rows.append((w["name"], f"{mode.label(w['pct'], width=3)}   resets {clock:<12}  in {countdown}{marker}"))
         else:
-            rows.append((w["name"], f"{w['pct']:>3.0f}%{marker}"))
+            rows.append((w["name"], f"{mode.label(w['pct'], width=3)}{marker}"))
     rejected = usage.get("rejected")
     if isinstance(rejected, dict):
         # A refused header probe (setup-tokens): at its limit until it ends.
         cell = oauth.fresh_reset_strings(rejected)
         body = f"rejected   until {cell[1]:<12}  in {cell[0]}" if cell else "rejected"
         rows.append(("probe", body))
+    if binding := oauth.current_binding(usage):
+        rows = [(l, b + "  binding" if l == binding else b) for l, b in rows]
+    for early in oauth.recent_early_resets(usage):
+        try:
+            clock = oauth.format_reset(early["due"])[1]
+        except (KeyError, ValueError, TypeError):
+            continue
+        rows.append(("Early", f"{early['window']} reset early, was due {clock}"))
     return rows
 
 
@@ -248,6 +279,7 @@ def _format_usage_lines(
     usage: dict,
     fetched_at: float | None = None,
     extra_rows: tuple[tuple[str, str], ...] = (),
+    mode: QuotaDisplay = QuotaDisplay(),
 ) -> list[str]:
     """Padded "label: body" lines for one usage measurement.
 
@@ -255,7 +287,7 @@ def _format_usage_lines(
     join the width computation and the output, appended after the usage
     rows, so a wider label there still lines every column up.
     """
-    rows = [*_usage_rows(usage, fetched_at), *extra_rows]
+    rows = [*_usage_rows(usage, fetched_at, mode), *extra_rows]
     width = max((len(label) for label, _ in rows), default=0) + 1  # label + ':'
     return [_pad_row(label, body, width) for label, body in rows]
 
@@ -340,11 +372,11 @@ SENTINEL_NOTES = {
     USAGE_FOREIGN_CREDENTIAL: "live credential belongs to another account — a switch repairs it",
     USAGE_API_KEY: "API key (no quota)",
     USAGE_KEYCHAIN_UNAVAILABLE: "keychain unavailable — locked or in use; try again",
-    USAGE_RELOGIN_REQUIRED: "re-login needed — refresh token dead; log in with Claude Code, then run: ccswap add",
+    USAGE_RELOGIN_REQUIRED: "re-login needed — refresh token dead; run: ccswap relogin <num> (active account: /login, then ccswap add)",
 }
 
 
-def last_seen_note(entry: UsageEntry) -> str | None:
+def last_seen_note(entry: UsageEntry, mode: QuotaDisplay = QuotaDisplay()) -> str | None:
     """"last seen 53% used · 12m ago" from an entry's last-good measurement.
 
     Public: the TUI renders the same note under sentinel states (see
@@ -356,7 +388,7 @@ def last_seen_note(entry: UsageEntry) -> str | None:
     if headroom is None:
         return None
     return (
-        f"last seen {100 - headroom:.0f}% used · "
+        f"last seen {mode.label(100 - headroom)} · "
         f"{format_age(int(entry.fetched_at * 1000))}"
     )
 
@@ -381,8 +413,32 @@ def _plan_marker(record: dict | None, now: float) -> str:
     return marker
 
 
+def _use_row(plan: dict) -> tuple[str, str]:
+    """(label, body) for the ``use`` row of a use plan (``use_plan.use_plans``)."""
+    until = plan["until"]
+    clock = (
+        oauth.format_reset(datetime.fromtimestamp(until, timezone.utc).isoformat())[1]
+        if until is not None else "?"
+    )
+    state = plan["state"]
+    if state == "use-now":
+        body = f"now   {plan.get('why') or '7d resets soonest'}"
+    elif state == "waiting":
+        body = f"after {clock}   {plan.get('why') or '5h full'}"
+    elif state == "blocked":
+        body = f"blocked until {clock}   {plan.get('why') or '7d'} full"
+    elif state == "unused":
+        body = f"~{plan['unused_pct']:.0f}% of 7d unused at reset {clock}"
+    else:
+        body = "later"
+    return ("use", body)
+
+
 def _usage_entry_lines(
-    entry: UsageEntry, login_expires_at: float | None = None
+    entry: UsageEntry,
+    login_expires_at: float | None = None,
+    mode: QuotaDisplay = QuotaDisplay(),
+    plan: dict | None = None,
 ) -> list[str]:
     """Styled usage lines (sans indent) for one account's entry.
 
@@ -402,13 +458,14 @@ def _usage_entry_lines(
     last fetch error, so a failing endpoint is visible instead of a silent
     blank. A "login" row (``_login_row``) ends the block while the slot's
     stored login is due for renewal, whichever branch, so it shows under a
-    sentinel or a missing measurement too.
+    sentinel or a missing measurement too. A ``use`` row (``_use_row``) from
+    the caller's use plan ``plan`` precedes it.
     """
     login_row = _login_row(login_expires_at, entry.sentinel == USAGE_RELOGIN_REQUIRED)
     login_line = muted(_pad_row(*login_row, len(login_row[0]) + 1)) if login_row else None
     if entry.sentinel is not None:
         out = [dimmed(SENTINEL_NOTES.get(entry.sentinel, entry.sentinel))]
-        last_seen = last_seen_note(entry)
+        last_seen = last_seen_note(entry, mode)
         children = []
         if last_seen is not None and entry.sentinel != USAGE_API_KEY:
             children.append(muted(last_seen))
@@ -420,8 +477,8 @@ def _usage_entry_lines(
         )
         return out
     if entry.last_good is not None:
-        extra = (login_row,) if login_row is not None else ()
-        lines = _format_usage_lines(entry.last_good, entry.fetched_at, extra_rows=extra)
+        extra = tuple(r for r in (plan and _use_row(plan), login_row) if r)
+        lines = _format_usage_lines(entry.last_good, entry.fetched_at, extra_rows=extra, mode=mode)
         usage_count = len(lines) - len(extra)
         out = []
         if (
@@ -614,6 +671,7 @@ class ClaudeAccountSwitcher:
         ) = None
         # None = not pinned (read the file). {} = pinned, no per-gate overrides.
         self._poll_gate_overrides: dict[str, float] | None = None
+        self._poll_weekly_caps: dict[str, float] | None = None
         # (settings mtime, the usage section) — see _usage_settings.
         self._usage_settings_cache: tuple[float | None, UsageSettings] | None = None
 
@@ -2341,6 +2399,48 @@ class ClaudeAccountSwitcher:
                 self._logger.debug("Could not save subscription plans: %r", e)
         return self._stored_subscription_plans(accounts_info)
 
+    def _use_plans(self, accounts_info: list, entries: dict, seq_data: dict) -> dict[str, dict]:
+        """``use_plan.use_plans`` for one collect pass."""
+        return self._rank_use_plans(
+            {
+                str(info[0]): use_plan.UsePlanInput(
+                    usage=entries[str(info[0])].decision_value(),
+                    fetched_at=entries[str(info[0])].fetched_at,
+                    disabled=self._disabled_from_data(seq_data, str(info[0])),
+                    standby=self._standby_from_data(seq_data, str(info[0])),
+                )
+                for info in accounts_info
+            },
+            next((str(info[0]) for info in accounts_info if info[4]), None),
+        )
+
+    def snapshot_use_plans(self, accounts: Sequence[AccountSnapshot]) -> dict[str, dict]:
+        """``use_plan.use_plans`` for snapshot accounts, for a caller that
+        swapped in another reading after the snapshot was taken."""
+        return self._rank_use_plans(
+            {
+                a.number: use_plan.UsePlanInput(
+                    a.usage.decision_value(), a.usage.fetched_at, a.disabled, a.standby)
+                for a in accounts
+            },
+            next((a.number for a in accounts if a.is_active), None),
+        )
+
+    def _rank_use_plans(self, inputs: dict, active: str | None) -> dict[str, dict]:
+        """Judged on the reading and the settings auto-switching decides on,
+        so a stale or failed reading, or one auto would leave, never reads as
+        "use now"."""
+        auto = load_settings(self.backup_dir)
+        return use_plan.use_plans(
+            inputs,
+            self._usage_store.clock(),
+            gates=gate_thresholds(auto),
+            active=active,
+            models=effective_model_names(auto),
+            caps=weekly_cap_map(auto.weekly_caps),
+            windows=parse_window_selection(auto.windows),
+        )
+
     def accounts_snapshot(self, fetch: set[str] | None = None) -> AccountsSnapshot:
         """One-pass structured snapshot of every managed account, for the TUI.
 
@@ -2356,6 +2456,7 @@ class ClaudeAccountSwitcher:
         entries = self._collect_usage_entries(accounts_info, fetch=fetch)
         plans = self._plans_for_pass(accounts_info, fetch)
         seq_data = self._get_sequence_data() or {}
+        use_plans = self._use_plans(accounts_info, entries, seq_data)
         active_number: str | None = None
         accounts: list[AccountSnapshot] = []
         for num, email, org_name, org_uuid, is_active, creds, alias in accounts_info:
@@ -2377,6 +2478,7 @@ class ClaudeAccountSwitcher:
                     standby=self._standby_from_data(seq_data, n),
                     login_expires_at=oauth.login_expires_at_epoch(creds),
                     subscription_plan=plans.get(n),
+                    use_plan=use_plans.get(n),
                 )
             )
         return AccountsSnapshot(
@@ -2407,6 +2509,7 @@ class ClaudeAccountSwitcher:
         models: tuple[str, ...],
         account_windows: tuple[str, ...] = ("5h", "7d"),
         gate_thresholds: dict[str, float] | None = None,
+        weekly_caps: str | None = None,
     ) -> None:
         """Pin the threshold/models/account_windows poll planning keys on (set
         by a hosted auto engine so cadence follows its effective, CLI-merged
@@ -2414,9 +2517,11 @@ class ClaudeAccountSwitcher:
 
         ``gate_thresholds`` is the lowercased label → pct map of gates that
         do not inherit ``threshold`` (empty/None = every gate shares it).
+        ``weekly_caps`` is the engine's ``autoswitch.weeklyCaps``.
         """
         self._poll_inputs_override = (threshold, models, account_windows)
         self._poll_gate_overrides = dict(gate_thresholds or {})
+        self._poll_weekly_caps = weekly_cap_map(weekly_caps)
 
     def clear_poll_policy_inputs(self) -> None:
         """Drop the hosted engine's pin so poll planning falls back to the
@@ -2425,11 +2530,13 @@ class ClaudeAccountSwitcher:
         engine it belonged to is gone."""
         self._poll_inputs_override = None
         self._poll_gate_overrides = None
+        self._poll_weekly_caps = None
 
     def _load_poll_inputs(
         self,
-    ) -> tuple[float, tuple[str, ...], tuple[str, ...], dict[str, float]]:
-        """Threshold, model names, account windows, and per-gate overrides.
+    ) -> tuple[float, tuple[str, ...], tuple[str, ...], dict[str, float], dict[str, float]]:
+        """Threshold, model names, account windows, per-gate overrides, and
+        ``autoswitch.weeklyCaps`` by slot.
 
         The hosting engine's pin wins when present; otherwise the settings
         file, reloaded only when it changes (one stat per pass). Model names
@@ -2438,7 +2545,10 @@ class ClaudeAccountSwitcher:
         """
         if self._poll_inputs_override is not None:
             threshold, models, windows = self._poll_inputs_override
-            return threshold, models, windows, dict(self._poll_gate_overrides or {})
+            return (
+                threshold, models, windows, dict(self._poll_gate_overrides or {}),
+                dict(self._poll_weekly_caps or {}),
+            )
         mtime = settings_stamp(self.backup_dir)
         if self._poll_inputs_cache is not None and self._poll_inputs_cache[0] == mtime:
             return self._poll_inputs_cache[1]
@@ -2448,6 +2558,7 @@ class ClaudeAccountSwitcher:
             effective_model_names(loaded),
             parse_window_selection(loaded.windows),
             gate_thresholds(loaded).overrides,
+            weekly_cap_map(loaded.weekly_caps),
         )
         self._poll_inputs_cache = (mtime, inputs)
         return inputs
@@ -2457,7 +2568,7 @@ class ClaudeAccountSwitcher:
         poll planning: the hosting engine's pinned values when present, else
         the settings file (reloaded only when it changes — one stat per
         pass)."""
-        threshold, models, windows, _gates = self._load_poll_inputs()
+        threshold, models, windows, _gates, _caps = self._load_poll_inputs()
         return threshold, models, windows
 
     def _usage_settings(self) -> UsageSettings:
@@ -2473,7 +2584,7 @@ class ClaudeAccountSwitcher:
 
     def _probe_options(self, last_usage: dict | None) -> dict:
         """The usage-setting arguments of ``oauth.try_fetch_usage_for_account``:
-        ``usage.requestLog``, and for a setup-token account ``usage.headerProbe``,
+        ``usage.requestLog``, ``usage.resetGrants``, and for a setup-token account ``usage.headerProbe``,
         ``usage.fableProbe`` and the account's stored reading, which tells the
         probe that a per-model bucket is spent and not to be asked about again
         yet."""
@@ -2483,6 +2594,8 @@ class ClaudeAccountSwitcher:
             "scoped_probe": usage.fable_probe,
             "last_usage": last_usage,
             "request_log": usage.request_log,
+            "reset_grants": usage.reset_grants,
+            "reset_asks_path": self.backup_dir / "reset-asks.json",
         }
 
     def switchable_account_numbers(self) -> list[str]:
@@ -4767,6 +4880,105 @@ class ClaudeAccountSwitcher:
             print(f"{dimmed(f'Moved from slot {migrate_from} → {slot}')}")
         print(f"{accent('Added')} Account {account_num}: {current_email} {muted(f'[{tag}]')}")
 
+    def relogin_account(self, identifier: str) -> None:
+        """Renew a saved account's login without switching to it.
+
+        Runs ``claude auth login`` in a throwaway ``CLAUDE_CONFIG_DIR`` under
+        the backup dir, checks that the new login is the slot's email and org
+        and that its token resolves to that account, then saves it to the slot.
+        The live login is never touched, so the active account is refused: its
+        login belongs to Claude Code (``/login`` there, then ``ccswap add``).
+        The temporary profile and its Keychain entry are removed either way.
+        """
+        import subprocess
+        import tempfile
+
+        from ccswap.session import (
+            delete_macos_keychain_entry,
+            read_config_dir_credentials,
+            read_session_identity,
+        )
+
+        self._refuse_session_shell()
+        if not self.sequence_file.exists():
+            raise ConfigError("No accounts are managed yet")
+        account_num, email, org_uuid = self.resolve_account(identifier)
+        stored = oauth.extract_oauth_data(self._read_account_credentials(account_num, email) or "")
+        if self._account_kind(account_num) == "api_key" or oauth.is_setup_token(stored):
+            raise ConfigError(
+                f"Account {account_num} holds a token, not a login. "
+                f"Replace it with `ccswap add-token --slot {account_num}`."
+            )
+        slot_uuid = (self._get_sequence_data() or {}).get("accounts", {}).get(account_num, {}).get("uuid", "")
+        live = self._get_current_identity_triple()
+        if live is not None and (live[0], live[1]) == (email, org_uuid):
+            raise ConfigError(
+                f"Account {account_num} is the active login. Run /login in "
+                f"Claude Code as {email}, then `ccswap add`."
+            )
+        claude = shutil.which("claude")
+        if not claude:
+            raise ConfigError("Claude Code (`claude`) is not on the PATH")
+
+        self._setup_directories()
+        profile = Path(tempfile.mkdtemp(prefix="relogin-", dir=self.backup_dir))
+        try:
+            env = dict(os.environ, CLAUDE_CONFIG_DIR=str(profile))
+            # The Keychain entry must follow the throwaway profile, never the live one.
+            env.pop("CLAUDE_SECURESTORAGE_CONFIG_DIR", None)
+            print(f"Sign in as {accent(email)} in the browser window Claude Code opens.")
+            result = subprocess.run([claude, "auth", "login", "--email", email], env=env)
+            if result.returncode != 0:
+                raise ConfigError(
+                    f"`claude auth login` exited with {result.returncode}. "
+                    f"Account {account_num} was not changed."
+                )
+            signed_in = read_session_identity(profile)
+            if signed_in != (email, org_uuid):
+                who = f"{signed_in[0]} ({signed_in[1] or 'personal'})" if signed_in else "no readable account"
+                raise ValidationError(
+                    f"That login is {who}, not account {account_num} "
+                    f"({email}). Account {account_num} was not changed."
+                )
+            # Claude Code saves a macOS login to the Keychain even when
+            # ccswap's own backend is the file; the profile is new, so no stale seed.
+            creds = read_config_dir_credentials(
+                str(profile), strict_keychain=self._store._keychain_platform(),
+                use_keychain=self.platform == Platform.MACOS,
+            )
+            oauth_data = oauth.extract_oauth_data(creds) if creds else None
+            if not oauth_data or not oauth_data.get("refreshToken"):
+                raise CredentialReadError(
+                    f"The new login left no readable credential. "
+                    f"Account {account_num} was not changed."
+                )
+            creds = self._reject_foreign_credential_capture(creds, email, org_uuid, slot_uuid or "")
+            with FileLock(self.lock_file):
+                # The slot may have been removed or reused during the browser login.
+                data = self._get_sequence_data() or {}
+                record = data.get("accounts", {}).get(account_num) or {}
+                if (record.get("email"), record.get("organizationUuid", "") or "") != (email, org_uuid):
+                    raise ConfigError(
+                        f"Account {account_num} changed during the login. Nothing was saved."
+                    )
+                # Switched to meanwhile: the old login is live, and the next
+                # switch away would write it back over this one.
+                if self._live_identity_matches(email, org_uuid):
+                    raise ConfigError(
+                        f"Account {account_num} became the active login during the "
+                        f"sign-in. Nothing was saved; run /login in Claude Code as "
+                        f"{email}, then `ccswap add`."
+                    )
+                self._write_account_credentials(account_num, email, creds)
+                self._usage_store.clear_dead_token(
+                    [account_num], {account_num: (email, org_uuid)}
+                )
+        finally:
+            delete_macos_keychain_entry(profile)
+            shutil.rmtree(profile, ignore_errors=True)
+        self._logger.info(f"Renewed the login for account {account_num}: {email}")
+        print(f"{accent('Renewed the login')} for Account {account_num} ({email}).")
+
     def add_account_from_token(
         self,
         token: str,
@@ -6660,7 +6872,9 @@ class ClaudeAccountSwitcher:
         # of autoswitch.windows: excluding a window here would make polling
         # itself blind to it, not just the switch decision, and users can
         # still see the ignored window's usage in `ccswap list`.
-        threshold, models, _account_windows, gate_overrides = self._load_poll_inputs()
+        threshold, models, account_windows, gate_overrides, caps = self._load_poll_inputs()
+        if "7d" not in account_windows:
+            caps = {}  # autoswitch.windows 5h: the weekly cap doesn't count, so it can't steer cadence
         plans: dict[str, tuple[float | None, float | None]] = {}
         for num, rec in records.items():
             if rec.sentinel is not None or rec.error is not None:
@@ -6671,8 +6885,11 @@ class ClaudeAccountSwitcher:
                 prev_interval_s=before.poll_interval_s if before else None,
                 # The fetched reading: a status-line overlay is seconds old and
                 # would hide the movement that sets the cadence.
-                prev_usage=before.fetched_last_good if before else None,
-                new_usage=rec.usage,
+                # weeklyCaps: a capped account nears its switch line sooner.
+                prev_usage=poll_policy.weekly_capped(
+                    before.fetched_last_good if before else None, caps.get(num)
+                ),
+                new_usage=poll_policy.weekly_capped(rec.usage, caps.get(num)),
                 is_active=bool(info_by_num[num][4]),
                 threshold=threshold,
                 models=models,
@@ -7060,6 +7277,7 @@ class ClaudeAccountSwitcher:
         accounts_info: list[tuple[int, str, str, str, bool, str, str]],
         entries: dict[str, UsageEntry],
         plans: dict[str, dict] | None = None,
+        use_plans: dict[str, dict] | None = None,
     ) -> dict:
         """Build the ``--list --json`` payload from gathered account + usage data."""
         active_num: int | None = None
@@ -7092,6 +7310,7 @@ class ClaudeAccountSwitcher:
                     standby=self._standby_from_data(seq_data, str(num)),
                     login_expires_at=oauth.login_expires_at_iso(creds),
                     subscription_plan=(plans or {}).get(str(num)),
+                    use_plan=(use_plans or {}).get(str(num)),
                 )
             )
         payload = {
@@ -7157,15 +7376,17 @@ class ClaudeAccountSwitcher:
                 oauth.relevant_windows(entries[str(info[0])].last_good), sort, now
             ))
 
-        if json_output:
-            return self._build_list_payload(accounts_info, entries, plans)
-
         seq_data = self._get_sequence_data() or {}
-        tag_mode = load_ui_settings(self.backup_dir).org_tag
+        use_plans = self._use_plans(accounts_info, entries, seq_data)
+
+        if json_output:
+            return self._build_list_payload(accounts_info, entries, plans, use_plans)
+
+        ui = load_ui_settings(self.backup_dir)
         emails = [info[1] for info in accounts_info]
         print(bolded("Accounts:"))
         for i, (num, email, org_name, org_uuid, is_active, creds, alias) in enumerate(accounts_info):
-            tag = self._tag_suffix(tag_mode, emails, email, org_name, org_uuid)
+            tag = self._tag_suffix(ui.org_tag, emails, email, org_name, org_uuid)
             label = f"{accent(alias)} ({email})" if alias else email
             markers = ""
             if is_active:
@@ -7177,7 +7398,9 @@ class ClaudeAccountSwitcher:
             markers += _plan_marker(plans.get(str(num)), self._usage_store.clock())
             print(f"  {num}: {label}{tag}{markers}")
             login_expires_at = oauth.login_expires_at_epoch(creds)
-            for line in _usage_entry_lines(entries[str(num)], login_expires_at):
+            for line in _usage_entry_lines(
+                entries[str(num)], login_expires_at, ui.effective_quota_display, use_plans.get(str(num))
+            ):
                 print(f"     {line}")
 
             if show_token_status:
@@ -7347,8 +7570,9 @@ class ClaudeAccountSwitcher:
 
         if account_num:
             emails = [a.get("email", "") for a in data.get("accounts", {}).values()]
+            ui = load_ui_settings(self.backup_dir)
             tag = self._tag_suffix(
-                load_ui_settings(self.backup_dir).org_tag,
+                ui.org_tag,
                 emails, current_email, org_name, current_org_uuid,
             )
             total = len(data.get("accounts", {}))
@@ -7361,7 +7585,7 @@ class ClaudeAccountSwitcher:
             entry, login_expires_at = self._active_account_usage(
                 account_num, current_email, current_org_uuid
             )
-            for line in _usage_entry_lines(entry, login_expires_at):
+            for line in _usage_entry_lines(entry, login_expires_at, ui.effective_quota_display):
                 print(f"  {line}")
         else:
             print(f"{bolded('Status:')} {current_email} {dimmed('(not managed)')}")
@@ -9549,6 +9773,16 @@ class ClaudeAccountSwitcher:
                 delete_macos_keychain_entry(d)
             removed_items.append(
                 f"Session profiles: {', '.join(d.name for d in session_dirs)}"
+            )
+        # Left by a `relogin` whose terminal was closed mid sign-in.
+        relogin_dirs = sorted(self.backup_dir.glob("relogin-*")) if self.backup_dir.is_dir() else []
+        if relogin_dirs:
+            from ccswap.session import delete_macos_keychain_entry
+
+            for d in relogin_dirs:
+                delete_macos_keychain_entry(d)
+            removed_items.append(
+                f"Unfinished relogin profiles: {', '.join(d.name for d in relogin_dirs)}"
             )
 
         # Remove backup directory

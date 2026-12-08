@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import pytest
 
-from ccswap import json_output, menubar, menubar_controller as mc
+from ccswap import json_output, menubar, menubar_controller as mc, menubar_popover, settings
 from ccswap.exceptions import ClaudeSwitchError
 from ccswap.menubar import EngineStoppedEvent, MenuBarSettings
 from ccswap.models import AccountSnapshot, AccountsSnapshot
@@ -120,7 +121,7 @@ class Ev:
     message: str = "msg"
     dry_run: bool = False
 
-    def human(self):
+    def human(self, mode=None):
         return self.text
 
 
@@ -371,9 +372,9 @@ def test_threshold_restarts_running_engines(env):
     ctl._spawn = lambda fn, *a: None
     ctl.set_auto("claude", True)
     old = ctl.states["claude"].engine
-    assert ctl.set_threshold(95) is True
+    assert ctl.set_threshold(99.9) is True
     assert old.stopped and ctl.states["claude"].engine is not old
-    assert ctl.threshold() == 95
+    assert ctl.threshold() == 99.9
 
 
 # ---- watchers -----------------------------------------------------------------------
@@ -395,6 +396,39 @@ def test_watchers_refresh_only_their_own_provider(env):
     assert len(env.sw["codex"].fetches) == 1 and env.sw["agy"].fetches == []
 
 
+def test_roster_edit_from_the_cli_refreshes_only_that_provider(env):
+    roster = env.root / "agy-accounts.json"
+    roster.write_text("{}")
+    env.sw["agy"].sequence_file = roster
+    env.ctl.states["agy"] = env.ctl._build_state("agy", env.providers["agy"], env.sw["claude"])
+    ctl = refreshed(env)
+    for sw in env.sw.values():
+        sw.fetches.clear()
+    ctl.tick()
+    assert env.sw["agy"].fetches == []
+
+    os.utime(roster, (1, 1))  # `ccswap agy disable 2` rewrote the roster
+    ctl.tick()
+    ctl.tick()
+    assert len(env.sw["agy"].fetches) == 1
+    assert env.sw["claude"].fetches == [] and env.sw["codex"].fetches == []
+
+
+def test_roster_written_by_the_app_itself_is_refreshed_once(env):
+    roster = env.root / "agy-accounts.json"
+    roster.write_text("{}")
+    env.sw["agy"].sequence_file = roster
+    env.ctl.states["agy"] = env.ctl._build_state("agy", env.providers["agy"], env.sw["claude"])
+    ctl = refreshed(env)
+    env.sw["agy"].fetches.clear()
+
+    os.utime(roster, (1, 1))  # e.g. a menu action edits the roster, then refreshes
+    ctl.refresh("agy")
+    for _ in range(3):
+        ctl.tick()
+    assert len(env.sw["agy"].fetches) == 1
+
+
 def test_watcher_ignores_unchanged_identity(env):
     ctl = refreshed(env)
     env.sw["codex"].fetches.clear()
@@ -414,8 +448,8 @@ def test_payload_keys_and_provider_entries(env):
     assert set(p["health"]) == {"label", "attention"}
     assert set(p["title"]) == {"setting", "resolved", "text"}
     assert set(p["settings"]) == {
-        "style", "titleProvider", "titlePct", "showAccountName", "titleScoped",
-        "refreshInterval", "threshold", "strategy", "claudeIntegrations",
+        "style", "titleProvider", "titlePct", "quotaDisplay", "quotaLabels", "showAccountName", "titleScoped",
+        "refreshInterval", "launchAtLogin", "threshold", "strategy", "claudeIntegrations",
     }
     assert p["settings"]["claudeIntegrations"] == {"statusline": False, "mod": False}
     assert [e["id"] for e in p["providers"]] == ["claude", "codex", "agy"]
@@ -434,6 +468,19 @@ def test_payload_keys_and_provider_entries(env):
     assert row["number"] == 1 and row["active"] is True
     assert [w["id"] for w in row["windows"]] == ["5h", "7d"]
     assert p["providers"][1]["addToken"] is False
+
+
+def test_payload_carries_use_plan(env):
+    sw = env.sw["claude"]
+    plans = [{"state": "waiting", "until": 1796803200.0, "unused_pct": None, "why": "5h at 95%"}, {"state": "later"}]
+    sw.snapshot = replace(sw.snapshot, accounts=tuple(
+        replace(a, use_plan=p) for a, p in zip(sw.snapshot.accounts, plans)))
+    providers = refreshed(env).payload()["providers"]
+    rows = providers[0]["accounts"]
+    assert rows[0]["usePlan"] == {"state": "waiting", "until": "2026-12-09T08:00:00Z", "unusedPct": None,
+                                  "why": "5h at 95%"}
+    assert rows[1]["usePlan"]["until"] is None
+    assert providers[1]["accounts"][0]["usePlan"] is None
 
 
 def test_claude_integrations_load_in_payload(env):
@@ -480,6 +527,29 @@ def test_title_provider_follows_setting_including_auto(env):
     assert ctl.title_label() == "Claude Code"
 
 
+def test_quota_display_applies_to_the_title_and_saves_the_default(env):
+    ctl = refreshed(env)
+    ctl.states["claude"].adapted.update(
+        active_email="a@example.com",
+        active_usage={"five_hour": {"pct": 95}, "seven_day": {"pct": 101}},
+    )
+    assert menubar_popover.dispatch(ctl, {"action": "setQuotaDisplay", "value": "remaining"})["ok"]
+    assert "5h 5% left · 7d 0% left" in ctl.title()
+    assert ctl.payload()["settings"]["quotaDisplay"] == "remaining"
+    assert settings.load_ui_settings(ctl.backup_root).quota_display == "remaining"
+    assert menubar_popover.dispatch(ctl, {"action": "toggleQuotaLabel", "value": "used"})["ok"]
+    assert "5h 5% left · 7d 0% left" in ctl.title() and "used" not in ctl.title()
+    assert menubar_popover.dispatch(ctl, {"action": "toggleQuotaLabel", "value": "left"})["ok"]
+    assert "5h 5% · 7d 0%" in ctl.title() and "left" not in ctl.title()
+    assert ctl.set_quota_display("used")
+    assert "5h 95% used · 7d 101% used" in ctl.title()
+    settings.set_setting(ctl.backup_root, "ui.quotaLabels", "none")
+    assert ctl.tick()
+    assert "5h 95% · 7d 101%" in ctl.title()
+    prefs = ctl.payload()["settings"]
+    assert prefs["quotaDisplay"] == "used" and prefs["quotaLabels"] == "none"
+
+
 def test_set_display_rejects_bogus_and_persists(env):
     ctl = env.ctl
     changed = []
@@ -504,6 +574,25 @@ def test_set_display_rejects_bogus_and_persists(env):
     assert (loaded.title_provider, loaded.style, loaded.title_pct) == ("auto", "classic", "5h")
     assert (loaded.show_account_name, loaded.title_scoped, loaded.refresh_interval) == (False, True, 300)
     assert (env.root / "settings.json").exists()
+
+
+def test_login_switch_controls_shared_agent_from_both_menus(env, temp_home, monkeypatch):
+    from ccswap import launch_agent, menubar_classic, menubar_popover
+
+    monkeypatch.setattr(launch_agent.sys, "platform", "darwin")
+    monkeypatch.setattr(launch_agent, "_launchctl", lambda *args: pytest.fail(str(args)))
+    ctl = env.ctl
+    assert ctl.payload()["settings"]["launchAtLogin"] == "off"
+    assert not menubar_popover.dispatch(ctl, {"action": "setLaunchAtLogin", "value": "yes"})["ok"]
+    assert menubar_popover.dispatch(ctl, {"action": "setLaunchAtLogin", "value": True})["ok"]
+    assert launch_agent.plist_path(home=temp_home).is_file()
+    assert ctl.payload()["settings"]["launchAtLogin"] == "on"
+    menu = menubar_classic._settings_menu(ctl, ctl.payload())
+    row = next(r for r in menu.children if r.label == "Launch at login")
+    assert row.state is True
+    assert getattr(ctl, row.action)(*row.args)
+    assert not launch_agent.plist_path(home=temp_home).exists()
+    assert ctl.payload()["settings"]["launchAtLogin"] == "off"
 
 
 def test_history_reads_switch_lines(env):

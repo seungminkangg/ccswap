@@ -7,16 +7,20 @@ import json
 import logging
 import math
 import os
+import re
+import shutil
 import socket
 import ssl
+import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from ccswap import USER_AGENT
+import ccswap
 from ccswap.printer import warning as print_warning
 
 OAUTH_BETA_HEADER = "oauth-2025-04-20"
@@ -54,6 +58,12 @@ USAGE_PROBE_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude."
 # are not probed; a new bucket needs its model and prefix here and its display
 # name and claim in ``_UNIFIED_SCOPED_WINDOWS``.
 USAGE_PROBE_SCOPED_MODELS = {"claude-fable-5-1": "7d_oi"}
+
+# Banked limit resets come back only when the usage request adds
+# ``cedar_ember=1`` and names a current Claude Code client; ccswap's own user
+# agent gets ``eligible: false``. Polling that read every minute has drawn an
+# hour-long 429, so each account asks at most once per interval.
+RESET_GRANTS_INTERVAL_S = 6 * 3600
 
 _logger = logging.getLogger("ccswap")
 
@@ -156,8 +166,8 @@ def login_expires_at_iso(credentials: str) -> str | None:
 
     Claude Code stores ``refreshTokenExpiresAt`` (epoch milliseconds) next to the
     access token's ``expiresAt``. The two age differently: the access token is
-    renewed from the refresh token on its own, while the refresh token is only
-    ever replaced by a fresh ``/login``. Once it lapses the slot reports
+    renewed from the refresh token on its own, while the login expiry moves only
+    when a ``/login`` or a refresh response sets a new one. Once it lapses the slot reports
     ``relogin_required`` and nothing short of logging in again fixes it, so this
     is the date worth showing *before* that happens. Logins issued before Claude
     Code recorded the field carry nothing, which means "unknown", never "now".
@@ -324,7 +334,7 @@ def try_refresh_oauth_credentials(
             data=body,
             headers={
                 "Content-Type": "application/json",
-                "User-Agent": USER_AGENT,
+                "User-Agent": ccswap.USER_AGENT,
             },
             method="POST",
         )
@@ -336,6 +346,14 @@ def try_refresh_oauth_credentials(
         oauth["expiresAt"] = now_ms + resp_data["expires_in"] * 1000
         if resp_data.get("refresh_token"):
             oauth["refreshToken"] = resp_data["refresh_token"]
+        # Same rule as Claude Code: a numeric lifetime replaces the stored
+        # login expiry, anything else keeps the old one.
+        lifetime = resp_data.get("refresh_token_expires_in")
+        if (
+            isinstance(lifetime, (int, float)) and not isinstance(lifetime, bool)
+            and math.isfinite(lifetime) and lifetime > 0
+        ):
+            oauth["refreshTokenExpiresAt"] = now_ms + int(lifetime * 1000)
         if resp_data.get("scope"):
             oauth["scopes"] = resp_data["scope"].split()
 
@@ -491,7 +509,7 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
     headers = {
         "Authorization": f"Bearer {access_token}",
         "Content-Type": "application/json",
-        "User-Agent": USER_AGENT,
+        "User-Agent": ccswap.USER_AGENT,
     }
     req = urllib.request.Request(url, headers=headers)
     try:
@@ -625,18 +643,56 @@ def window_reset_passed(window: dict | None, now: float | None = None) -> bool:
         return False
 
 
+_claude_code_version: tuple[str | None, float] | None = None
+
+
+def claude_code_version() -> str | None:
+    """The installed Claude Code version, or None. A found version is reused
+    for one ``RESET_GRANTS_INTERVAL_S`` (Claude Code updates itself while the
+    menu bar and ``auto`` keep running); a failed lookup for ten minutes, so
+    a slow ``claude --version`` does not hold up every usage fetch."""
+    global _claude_code_version
+    now = time.monotonic()
+    if _claude_code_version is not None:
+        version, at = _claude_code_version
+        if now - at < (RESET_GRANTS_INTERVAL_S if version else 600):
+            return version
+    version = None
+    executable = shutil.which("claude")
+    if executable:
+        try:
+            result = subprocess.run(
+                [executable, "--version"], capture_output=True, text=True,
+                timeout=5, check=False, stdin=subprocess.DEVNULL,
+            )
+            match = re.match(r"(\d+\.\d+\.\d+)\b", result.stdout.strip())
+            version = match.group(1) if match else None
+        except (OSError, subprocess.SubprocessError):
+            pass
+    _claude_code_version = (version, now)
+    return version
+
+
 def request_usage_data(
-    access_token: str, *, request_log: bool = False, slot: str | None = None
+    access_token: str, *, request_log: bool = False, slot: str | None = None,
+    reset_grants: bool = False,
 ) -> dict:
     """Request raw utilization data from the Anthropic usage API.
 
     ``request_log`` logs one INFO line for the request (see
-    :func:`_log_usage_request`); ``slot`` is the account number it names."""
+    :func:`_log_usage_request`); ``slot`` is the account number it names.
+    ``reset_grants`` also asks for banked limit resets, as the installed
+    Claude Code does; without an installed Claude Code it is ignored."""
     url = "https://api.anthropic.com/api/oauth/usage"
+    user_agent = ccswap.USER_AGENT
+    version = claude_code_version() if reset_grants else None
+    if version:
+        url += "?cedar_ember=1"
+        user_agent = f"claude-cli/{version} (external, cli)"
     headers = {
         "Authorization": f"Bearer {access_token}",
         "anthropic-beta": OAUTH_BETA_HEADER,
-        "User-Agent": USER_AGENT,
+        "User-Agent": user_agent,
     }
     req = urllib.request.Request(url, headers=headers)
     outcome, resp_headers = "?", None
@@ -866,7 +922,7 @@ def _probe_request(access_token: str, model: str) -> urllib.request.Request:
         "anthropic-beta": OAUTH_BETA_HEADER,
         "anthropic-version": USAGE_PROBE_API_VERSION,
         "Content-Type": "application/json",
-        "User-Agent": USER_AGENT,
+        "User-Agent": ccswap.USER_AGENT,
     }
     return urllib.request.Request(
         USAGE_PROBE_URL, data=body, headers=headers, method="POST"
@@ -1255,14 +1311,13 @@ def build_usage_result(data: dict) -> dict | None:
     eu = data.get("extra_usage")
     if eu and eu.get("is_enabled"):
         # Claude Code returns nullable used_credits, monthly_limit, and utilization
-        # (monthly_limit=None = unlimited). All three are needed to render the spend
-        # line, so when any is null skip just the spend entry; five_hour/seven_day
-        # go through unchanged.
+        # (monthly_limit=None = unlimited). When monthly_limit is None we still emit
+        # spend with limit=None, pct=None, unlimited=True so unlimited-cap accounts
+        # stay visible to spend alerts and UI warnings.
         used_credits = eu.get("used_credits")
         monthly_limit = eu.get("monthly_limit")
         utilization = eu.get("utilization")
         if utilization is None and used_credits is not None and monthly_limit:
-            # The API sends utilization=null before the first credit is spent.
             try:
                 utilization = float(used_credits) / float(monthly_limit) * 100
             except (TypeError, ValueError):
@@ -1278,9 +1333,36 @@ def build_usage_result(data: dict) -> dict | None:
                 if eu.get("resets_at"):
                     spend_entry["resets_at"] = eu["resets_at"]
                     spend_entry["countdown"], spend_entry["clock"] = format_reset(eu["resets_at"])
+                if eu.get("spend_limit_reached") is True:
+                    spend_entry["limit_reached"] = True
                 result["spend"] = spend_entry
             except (TypeError, ValueError) as e:
                 _logger.debug("extra_usage parse failed: %r", e)
+        elif used_credits is not None and monthly_limit is None:
+            try:
+                spend_entry = {
+                    "used": float(used_credits) / 100,
+                    "limit": None,
+                    "pct": None,
+                    "currency": eu.get("currency", "USD"),
+                    "unlimited": True,
+                }
+                if eu.get("resets_at"):
+                    spend_entry["resets_at"] = eu["resets_at"]
+                    spend_entry["countdown"], spend_entry["clock"] = format_reset(eu["resets_at"])
+                if eu.get("spend_limit_reached") is True:
+                    spend_entry["limit_reached"] = True
+                result["spend"] = spend_entry
+            except (TypeError, ValueError) as e:
+                _logger.debug("extra_usage unlimited parse failed: %r", e)
+    elif isinstance(eu, dict) and eu.get("is_enabled") is False:
+        reason = eu.get("disabled_reason")
+        user_disabled = eu.get("user_disabled") is True
+        if (isinstance(reason, str) and reason) or user_disabled:
+            result["spend_off"] = {
+                "reason": reason if isinstance(reason, str) and reason else None,
+                "user_disabled": user_disabled,
+            }
 
     # Per-model weekly limits live in the newer ``limits`` array as
     # ``weekly_scoped`` entries carrying a ``scope.model.display_name`` (e.g.
@@ -1309,8 +1391,81 @@ def build_usage_result(data: dict) -> dict | None:
             scoped.append(scoped_entry)
         if scoped:
             result["scoped"] = scoped
+        _add_limit_details(limits, data.get("weekly_scoped_shares"), result)
+
+    banked = _banked_resets(data.get("cedar_ember"))
+    if banked is not None:
+        result["reset_credits"] = banked
 
     return result if result else None
+
+
+def _scoped_name(lim: dict) -> str | None:
+    scope = lim.get("scope")
+    model = scope.get("model") if isinstance(scope, dict) else None
+    name = model.get("display_name") if isinstance(model, dict) else None
+    return name if isinstance(name, str) and name else None
+
+
+def _add_limit_details(limits: list, shares: object, result: dict) -> None:
+    """Display-only extras from ``limits``: which limit binds, and each
+    model's share of the weekly limit. Anything malformed is skipped."""
+    active = [l for l in limits if isinstance(l, dict) and l.get("is_active") is True]
+    if len(active) == 1:
+        kind = active[0].get("kind")
+        binding = {"session": "5h", "weekly_all": "7d"}.get(kind) if isinstance(kind, str) else None
+        if kind == "weekly_scoped":
+            binding = _scoped_name(active[0])
+        if binding:
+            result["binding"] = binding
+    if not isinstance(shares, list):
+        return
+    by_name = {w["name"]: w for w in result.get("scoped", ())}
+    for item in shares:
+        if not isinstance(item, dict):
+            continue
+        index, allowance = item.get("limit_index"), item.get("allowance_percent_of_weekly")
+        if (
+            isinstance(index, bool) or not isinstance(index, int)
+            or not 0 <= index < len(limits) or not isinstance(limits[index], dict)
+            or limits[index].get("kind") != "weekly_scoped"
+            # The range check also refuses NaN and inf, and unlike isfinite
+            # never overflows on a huge int.
+            or isinstance(allowance, bool) or not isinstance(allowance, (int, float))
+            or not 0 <= allowance <= 100
+        ):
+            continue
+        entry = by_name.get(_scoped_name(limits[index]))
+        if entry is not None:
+            entry["share"] = float(allowance)
+
+
+def _banked_resets(block: object) -> dict | None:
+    """``cedar_ember`` as the ``reset_credits`` shape Codex uses: the resets
+    held and the earliest expiry among grants that still hold one. None when
+    the account is not eligible or the block is unreadable."""
+    if not isinstance(block, dict) or block.get("eligible") is not True:
+        return None
+    grants = block.get("grants", [])
+    if not isinstance(grants, list):
+        return None
+    held = 0
+    expiries: list[datetime] = []
+    for grant in grants:
+        left = grant.get("resets_left") if isinstance(grant, dict) else None
+        if isinstance(left, bool) or not isinstance(left, int) or left < 0:
+            return None
+        held += left
+        try:
+            ends = datetime.fromisoformat(str(grant.get("ends_at")).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if left and ends.tzinfo is not None:
+            expiries.append(ends)
+    result: dict = {"available": held}
+    if expiries:
+        result["expires_at"] = min(expiries).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return result
 
 
 # Label of the 5-hour window as ``relevant_windows`` reports it. The only
@@ -1497,6 +1652,8 @@ def try_fetch_usage_for_account(
     scoped_probe: bool = False,
     last_usage: dict | None = None,
     request_log: bool = False,
+    reset_grants: bool = False,
+    reset_asks_path: os.PathLike | str | None = None,
 ) -> UsageOutcome:
     """Fetch usage for an account, refreshing expired tokens for inactive accounts only.
 
@@ -1515,7 +1672,11 @@ def try_fetch_usage_for_account(
     the ``"setup-token"`` error and no request is sent. ``scoped_probe`` and
     ``last_usage`` (the account's stored reading) only shape that probe, see
     :func:`_usage_from_probe`. ``request_log`` logs a line for each usage
-    endpoint request (see :func:`request_usage_data`).
+    endpoint request (see :func:`request_usage_data`). ``reset_grants``
+    (``usage.resetGrants``) adds banked resets, asked at most every
+    ``RESET_GRANTS_INTERVAL_S`` and carried over from ``last_usage`` between
+    asks. ``reset_asks_path`` records each ask, answered or not, so every
+    process sharing it paces failed asks too.
     """
     context = f"for account {account_num}"  # no email: paste-safe for public issues
     oauth = extract_oauth_data(credentials)
@@ -1531,6 +1692,19 @@ def try_fetch_usage_for_account(
         return UsageOutcome(None, error="setup-token")
 
     working_credentials = credentials
+    now = time.time()
+    # Without Claude Code to name, nothing is asked and nothing is carried.
+    resets_on = bool(reset_grants and claude_code_version())
+    asked_key = f"{account_num}:{email}"
+    ask_resets = resets_on and _reset_grants_due(
+        last_usage, now, _read_reset_asks(reset_asks_path).get(asked_key)
+    )
+    if ask_resets:
+        _note_reset_ask(reset_asks_path, asked_key, now)
+
+    def result(data: dict) -> UsageOutcome:
+        usage = _with_banked_resets(build_usage_result(data), last_usage, resets_on, ask_resets, now)
+        return UsageOutcome(_with_early_resets(usage, last_usage, now, account_num))
 
     if (
         not is_active
@@ -1574,8 +1748,10 @@ def try_fetch_usage_for_account(
         # the 401 path below retries the refresh.
 
     try:
-        data = request_usage_data(access_token, request_log=request_log, slot=account_num)
-        return UsageOutcome(build_usage_result(data))
+        data = request_usage_data(
+            access_token, request_log=request_log, slot=account_num, reset_grants=ask_resets
+        )
+        return result(data)
     except urllib.error.HTTPError as e:
         kind, retry_after = _classify_usage_error(e)
         if (
@@ -1623,8 +1799,10 @@ def try_fetch_usage_for_account(
             return UsageOutcome(None, error="refresh-failed")
 
         try:
-            data = request_usage_data(new_token, request_log=request_log, slot=account_num)
-            return UsageOutcome(build_usage_result(data))
+            data = request_usage_data(
+                new_token, request_log=request_log, slot=account_num, reset_grants=ask_resets
+            )
+            return result(data)
         except Exception as retry_error:
             kind, retry_after = _classify_usage_error(retry_error)
             _log_usage_failure(context + " after refresh", retry_error, kind, retry_after)
@@ -1633,6 +1811,176 @@ def try_fetch_usage_for_account(
         kind, retry_after = _classify_usage_error(e)
         _log_usage_failure(context, e, kind, retry_after)
         return UsageOutcome(None, error=kind, retry_after_s=retry_after)
+
+
+def _read_reset_asks(path: os.PathLike | str | None) -> dict[str, float]:
+    """``"slot:email"`` -> when banked resets were last asked, answered or not."""
+    if path is None:
+        return {}
+    try:
+        data = json.loads(open(path, encoding="utf-8").read())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        k: float(v) for k, v in data.items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool)
+    }
+
+
+def _note_reset_ask(path: os.PathLike | str | None, key: str, now: float) -> None:
+    """Record an ask before it is sent, so a failure still counts as one.
+
+    shortcut: unlocked read-modify-write; two processes asking at once can
+    lose one entry, costing one extra ask. Lock it if that ever matters."""
+    if path is None:
+        return
+    from ccswap.fsutil import atomic_write_text
+
+    asks = _read_reset_asks(path)
+    # Entries older than the interval no longer pace anything.
+    asks = {k: v for k, v in asks.items() if 0 <= now - v < RESET_GRANTS_INTERVAL_S}
+    asks[key] = now
+    try:
+        atomic_write_text(path, json.dumps(asks, sort_keys=True))
+    except OSError:
+        pass
+
+
+def _reset_grants_due(
+    last_usage: dict | None, now: float, asked_at: float | None = None
+) -> bool:
+    """Due after the interval, or sooner once the earliest banked reset the
+    last answer reported expires, so a spent count is not shown for hours.
+
+    ``asked_at`` is the last recorded ask. One newer than the stored answer
+    failed, and it waits out the interval too: retrying it at every backoff
+    would repeat the request every 30 seconds."""
+    checked = last_usage.get("reset_credits_checked_at") if isinstance(last_usage, dict) else None
+    if isinstance(checked, bool) or not isinstance(checked, (int, float)):
+        checked = None
+    if asked_at is not None and (checked is None or asked_at > checked):
+        return not 0 <= now - asked_at < RESET_GRANTS_INTERVAL_S
+    if checked is None:
+        return True
+    if not 0 <= now - checked < RESET_GRANTS_INTERVAL_S:
+        return True
+    credits = last_usage.get("reset_credits")
+    expires = credits.get("expires_at") if isinstance(credits, dict) else None
+    try:
+        expiry = datetime.fromisoformat(expires.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
+    # Only an expiry after the last answer: one the server still listed as
+    # ended would otherwise be asked about on every poll.
+    return checked < expiry <= now
+
+
+def _with_banked_resets(
+    usage: dict | None, last_usage: dict | None, enabled: bool, asked: bool, now: float
+) -> dict | None:
+    """Stamp a reading that asked for banked resets, or carry the last answer
+    onto one that did not. With the setting off, no banked resets are kept."""
+    if usage is None or not enabled:
+        return usage
+    if asked:
+        return {**usage, "reset_credits_checked_at": now}
+    return carry_banked_resets(usage, last_usage)
+
+
+EARLY_RESET_KEEP_S = 24 * 3600
+_EARLY_RESET_DUE_MIN_S = 10 * 60
+_EARLY_RESET_MOVE_MIN_S = 60 * 60
+
+
+def _iso_epoch(value: object) -> float | None:
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def recent_early_resets(usage: dict, now: float | None = None) -> list[dict]:
+    """``usage``'s early-reset flags seen in the last ``EARLY_RESET_KEEP_S``.
+    Readers filter too, since a stored reading may not be refetched for days."""
+    now = time.time() if now is None else now
+    flags = usage.get("early_resets")
+    return [
+        e for e in (flags if isinstance(flags, list) else ())
+        if isinstance(e, dict) and isinstance(e.get("window"), str) and e["window"]
+        and isinstance(e.get("due"), str)
+        and isinstance(e.get("seen_at"), (int, float))
+        and not isinstance(e["seen_at"], bool) and 0 <= now - e["seen_at"] <= EARLY_RESET_KEEP_S
+    ]
+
+
+def current_binding(usage: dict) -> str | None:
+    """``usage``'s binding limit, or None once that window's reset has passed
+    (a cached reading served after the reset no longer says what binds)."""
+    binding = usage.get("binding")
+    if not isinstance(binding, str):
+        return None
+    scoped = usage.get("scoped")
+    window = {"5h": usage.get("five_hour"), "7d": usage.get("seven_day")}.get(binding) or next(
+        (w for w in (scoped if isinstance(scoped, list) else ())
+         if isinstance(w, dict) and w.get("name") == binding), None)
+    return binding if isinstance(window, dict) and not window_reset_passed(window) else None
+
+
+def _early_key(window: object, due: object) -> tuple:
+    # resets_at carries microseconds that differ between requests.
+    epoch = _iso_epoch(due)
+    return (window, round(epoch / 60) if epoch is not None else due)
+
+
+def _with_early_resets(
+    usage: dict | None, last_usage: dict | None, now: float, account_num: str
+) -> dict | None:
+    """``usage`` with ``early_resets``: windows whose reset came, or moved,
+    well before the time the previous reading gave, with the percentage
+    dropped. Earlier flags are kept for ``EARLY_RESET_KEEP_S``. A malformed
+    stored reading is skipped, never raised on: it would fail every fetch."""
+    if usage is None or not isinstance(last_usage, dict):
+        return usage
+    kept = recent_early_resets(last_usage, now)
+    found = {_early_key(e.get("window"), e.get("due")) for e in kept}
+    def windows(u: dict):
+        yield "5h", u.get("five_hour")
+        yield "7d", u.get("seven_day")
+        scoped = u.get("scoped")
+        for w in scoped if isinstance(scoped, list) else ():
+            if isinstance(w, dict):
+                yield w.get("name"), w
+    before = dict(windows(last_usage))
+    for label, new in windows(usage):
+        old = before.get(label)
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            continue
+        due, then = old.get("resets_at"), _iso_epoch(old.get("resets_at"))
+        if then is None or then - now <= _EARLY_RESET_DUE_MIN_S:
+            continue
+        moved = _iso_epoch(new.get("resets_at")) if new.get("resets_at") else None
+        if moved is not None and abs(moved - then) <= _EARLY_RESET_MOVE_MIN_S:
+            continue
+        old_pct, new_pct = old.get("pct"), new.get("pct")
+        if not all(isinstance(p, (int, float)) and not isinstance(p, bool) for p in (old_pct, new_pct)):
+            continue
+        if new_pct < old_pct and _early_key(label, due) not in found:
+            found.add(_early_key(label, due))
+            kept.append({"window": label, "due": due, "seen_at": now})
+            _logger.info("Account %s: %s window reset early, was due %s", account_num, label, due)
+    return {**usage, "early_resets": kept} if kept else usage
+
+
+BANKED_RESET_KEYS = ("reset_credits", "reset_credits_checked_at")
+
+
+def carry_banked_resets(usage: dict, previous: object) -> dict:
+    """``usage`` with ``previous``'s banked-reset answer when it has none."""
+    if not isinstance(previous, dict) or "reset_credits_checked_at" in usage:
+        return usage
+    return {**usage, **{k: previous[k] for k in BANKED_RESET_KEYS if k in previous}}
 
 
 def fetch_usage_for_account(

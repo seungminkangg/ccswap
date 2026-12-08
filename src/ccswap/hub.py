@@ -120,11 +120,12 @@ def claude_body(usage: dict) -> dict:
     spend = usage.get("spend")
     if isinstance(spend, dict):
         # build_usage_result stored cents as currency units; undo that.
+        limit = spend.get("limit")
         body["extra_usage"] = {
             "is_enabled": True,
-            "monthly_limit": spend["limit"] * 100,
+            "monthly_limit": None if limit is None else limit * 100,
             "used_credits": spend["used"] * 100,
-            "utilization": spend["pct"],
+            "utilization": spend.get("pct"),
             "currency": spend.get("currency", "USD"),
         }
     limits = [
@@ -330,11 +331,18 @@ def is_loopback(host: str) -> bool:
         return False
 
 
+class HTTPServer6(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+def http_server_class(host: str) -> type[ThreadingHTTPServer]:
+    """Return an IPv6-capable ThreadingHTTPServer subclass for IPv6 hosts."""
+    return HTTPServer6 if ":" in host else ThreadingHTTPServer
+
+
 def serve(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, debug: bool = False) -> None:
-    server_cls = ThreadingHTTPServer
-    if ":" in host:
-        server_cls = type("HTTPServer6", (ThreadingHTTPServer,), {"address_family": socket.AF_INET6})
-    server = server_cls((host, port), make_handler(ensure_key(), default_snapshots(debug)))
+    server_cls = http_server_class(host)
+    server = server_cls((host.strip("[]"), port), make_handler(ensure_key(), default_snapshots(debug)))
     try:
         server.serve_forever()
     finally:

@@ -17,6 +17,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ccswap import macos_keychain, paths, spawn, usage_history
+from ccswap.settings import load_ui_settings
 from ccswap.exceptions import ClaudeSwitchError
 from ccswap.fsutil import atomic_write_text
 from ccswap.json_output import SCHEMA_VERSION, usage_row_fields
@@ -31,7 +32,9 @@ _RELATIVE_AUTH = Path(".gemini/antigravity-cli/antigravity-oauth-token")
 _SSH_KEYS = ("SSH_TTY", "SSH_CLIENT", "SSH_CONNECTION")
 _USAGE_TIMEOUT = 45
 _USAGE_PROMPT = "/usage"
+_NO_USAGE_SUBCOMMAND = 'unexpected argument "usage"'
 _POLL_SECONDS = 60
+_ORPHAN_TEMPDIR_GRACE_S = 120.0
 _CLI_MISSING = (
     "Antigravity CLI is not installed. Install it from "
     "https://antigravity.google/docs/getting-started/"
@@ -170,7 +173,8 @@ def parse_usage(document: dict) -> dict:
                     or not isinstance(fraction, (int, float))
                     or not math.isfinite(fraction)
                     or not 0 <= fraction <= 1
-                    or window not in ("weekly", "5h")
+                    # Unknown windows are kept; only weekly and 5h drive switching.
+                    or not isinstance(window, str) or not window
                     or not isinstance(bucket_id, str)
                     or not isinstance(bucket_name, str)
                     or not isinstance(reset, str)
@@ -236,6 +240,10 @@ class AgyAccountSwitcher:
                 raise AgyError("Invalid Antigravity account roster")
             emails.add(account["email"])
         return data
+
+    @property
+    def _stale_fallback_path(self) -> Path:
+        return self.backup_dir / "stale-fallback.json"
 
     def _credential_path(self, number: str) -> Path:
         return self.backup_dir / f"account-{number}.json"
@@ -319,10 +327,25 @@ class AgyAccountSwitcher:
             credential = Credential.parse(document)
         if fallback.exists():
             file_credential = Credential.parse(_json_file(fallback))
-            if credential is None or file_credential.document != credential.document:
+            if (
+                credential is None
+                or file_credential.email != credential.email
+                or file_credential.document["token"]["refresh_token"]
+                != credential.document["token"]["refresh_token"]
+            ):
                 raise AgyError("Antigravity Keychain and fallback file conflict")
-            # A stale duplicate would become active if the Keychain later failed.
-            raise AgyError("Antigravity has both Keychain and fallback credentials; backend is ambiguous")
+            # Same login as the Keychain: agy leaves this behind after one failed
+            # Keychain save and never removes it. Left in place it would become
+            # active after a switch if the Keychain ever failed, so keep a private
+            # copy and remove it.
+            self._write(self._stale_fallback_path, file_credential.document)
+            # agy shares no lock with ccswap; never delete a login it wrote since.
+            if fallback.exists() and _json_file(fallback) != file_credential.document:
+                raise AgyError("Antigravity Keychain and fallback file conflict")
+            try:
+                fallback.unlink(missing_ok=True)
+            except OSError:
+                raise AgyError("Cannot move aside the stale Antigravity fallback file") from None
         return NativeLogin("keychain", credential)
 
     @staticmethod
@@ -414,10 +437,16 @@ class AgyAccountSwitcher:
             number = self._resolve(identifier, data)
             if not assume_yes and input(f"Remove saved Antigravity account {number}? [y/N] ").lower() != "y":
                 return
-            del data["accounts"][number]
+            email = data["accounts"].pop(number)["email"]
             self._write(self.sequence_file, data)
             for path in (self._credential_path(number), self.backup_dir / f"usage-{number}.json"):
                 path.unlink(missing_ok=True)
+            stale = self._stale_fallback_path
+            try:  # the set-aside fallback may hold this account's login too
+                if stale.exists() and Credential.parse(_json_file(stale)).email == email:
+                    stale.unlink()
+            except (AgyError, OSError):
+                pass
         print(f"Removed saved Antigravity account {number}")
 
     def set_account_standby(self, identifier: str, standby: bool) -> tuple[str, str]:
@@ -501,12 +530,13 @@ class AgyAccountSwitcher:
         if not payload["accounts"]:
             print("No managed Antigravity accounts")
         else:
+            mode = load_ui_settings(self.backup_dir.parent).effective_quota_display
             for account in payload["accounts"]:
                 marker = " ● active" if account["active"] else ""
                 marker += " (standby)" if account["standby"] else ""
                 print(f"{account['number']:>2}  {account['email']}  [Antigravity]{marker}")
                 for window in (account["usage"] or account.get("lastGoodUsage") or {}).get("scoped", []):
-                    print(f"    {window['name']}: {window['pct']:.0f}% used")
+                    print(f"    {window['name']}: {mode.label(window['pct'])}")
                 if account["error"]:
                     print(f"    {account['error']}")
         return payload
@@ -615,11 +645,22 @@ class AgyAccountSwitcher:
             result = None
             failure = None
             try:
-                # A warm-up turn needs no slash commands; /usage is one.
-                extra = [] if prompt == _USAGE_PROMPT else ["--sandbox", "--disable-slash-commands"]
-                result = spawn.run([binary, "-p", prompt, "--output-format", "json", *extra],
-                                   cwd=home, env=env, capture_output=True, text=True,
-                                   stdin=subprocess.DEVNULL, timeout=timeout)
+                def run(argv: list[str], limit: float):
+                    return spawn.run([binary, *argv], cwd=home, env=env, capture_output=True,
+                                     text=True, stdin=subprocess.DEVNULL, timeout=limit)
+
+                if prompt == _USAGE_PROMPT:
+                    result = run(["usage", "--json"], timeout)
+                    # agy before 1.5.22 has no usage subcommand; its print mode runs /usage.
+                    if result.returncode != 0 and _NO_USAGE_SUBCOMMAND in (result.stderr or ""):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(binary, timeout)
+                        result = run(["-p", prompt, "--output-format", "json"], remaining)
+                else:
+                    # A warm-up turn needs no slash commands.
+                    result = run(["-p", prompt, "--output-format", "json",
+                                  "--sandbox", "--disable-slash-commands"], timeout)
             except (OSError, subprocess.SubprocessError):
                 failure = "Antigravity usage command failed or timed out"
             finally:
@@ -850,7 +891,7 @@ class AgyAccountSwitcher:
                 pct = window["pct"]
                 if type(pct) not in (int, float) or not math.isfinite(pct) or not 0 <= pct <= 100:
                     raise ValueError
-                if window["window"] not in ("weekly", "5h"):
+                if not isinstance(window["window"], str) or not window["window"]:
                     raise ValueError
                 if any(not isinstance(window[key], str) for key in ("name", "group", "bucket_id", "bucket_name", "resets_at")):
                     raise ValueError
@@ -893,7 +934,67 @@ class AgyAccountSwitcher:
                 accounts.append(AccountSnapshot(number, account["email"], "Antigravity", "", number == active,
                                                 "oauth", entry.recovery is None, entry,
                                                 standby=bool(account.get("standby"))))
+            self._reap_orphan_tempdirs()
             return AccountsSnapshot(active, tuple(sorted(accounts, key=lambda account: int(account.number))), time.time())
+
+    def _reap_orphan_tempdirs(self, *, grace_s: float = _ORPHAN_TEMPDIR_GRACE_S) -> int:
+        """Remove stale ``ccswap-agy-*`` temp directories left by detached updaters.
+
+        Must be called while holding ``self._lock()``. Skips any directory
+        referenced by a ``usage-*.json`` recovery marker, any directory still
+        containing an auth token file, and any directory touched within
+        ``grace_s``. Aborts silently if any ``usage-*.json`` cannot be read so
+        an unreadable recovery marker can never lead to deleting its directory.
+        """
+        protected: set[str] = set()
+        try:
+            usage_files = list(self.backup_dir.glob("usage-*.json"))
+        except OSError:
+            return 0
+        for usage_file in usage_files:
+            try:
+                cached = _json_file(usage_file)
+            except AgyError:
+                return 0
+            recovery = cached.get("recovery")
+            if isinstance(recovery, dict) and isinstance(recovery.get("path"), str):
+                recovery_path = Path(recovery["path"])
+                if recovery_path.is_relative_to(self.backup_dir):
+                    parts = recovery_path.relative_to(self.backup_dir).parts
+                    if parts and parts[0].startswith("ccswap-agy-"):
+                        protected.add(parts[0])
+        cutoff = time.time() - grace_s
+        removed = 0
+        try:
+            entries = list(self.backup_dir.iterdir())
+        except OSError:
+            return 0
+        for entry in entries:
+            if not entry.name.startswith("ccswap-agy-") or entry.name in protected:
+                continue
+            try:
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                if (entry / _RELATIVE_AUTH).exists() or (entry / _RELATIVE_AUTH).is_symlink():
+                    continue
+                newest = entry.stat().st_mtime
+                for root, dirs, files in os.walk(entry, followlinks=False):
+                    root_path = Path(root)
+                    for name in (*dirs, *files):
+                        try:
+                            st = (root_path / name).lstat()
+                            if st.st_mtime > newest:
+                                newest = st.st_mtime
+                        except OSError:
+                            continue
+                if newest > cutoff:
+                    continue
+                shutil.rmtree(entry, ignore_errors=True)
+                if not entry.exists():
+                    removed += 1
+            except OSError:
+                continue
+        return removed
 
     def usage_status(self, json_output: bool = False) -> dict:
         snapshot = self.accounts_snapshot()
@@ -906,10 +1007,11 @@ class AgyAccountSwitcher:
         elif not snapshot.accounts:
             print("No managed Antigravity accounts")
         else:
+            mode = load_ui_settings(self.backup_dir.parent).effective_quota_display
             for account in snapshot.accounts:
                 print(f"{account.number}  {account.email}")
                 for window in (account.usage.last_good or {}).get("scoped", []):
-                    print(f"  {window['name']}: {window['pct']:.0f}% used; resets {window['resets_at']}")
+                    print(f"  {window['name']}: {mode.label(window['pct'])}; resets {window['resets_at']}")
                 if account.usage.last_error:
                     print(f"  {account.usage.last_error}")
         return payload

@@ -13,6 +13,7 @@ from ccswap.agy_autoswitch import AgyAutoSwitchEngine
 from ccswap.autoswitch import ErrorEvent, TickOutcome
 from ccswap.codex_autoswitch import CodexAutoSwitchEngine
 from ccswap.models import AccountSnapshot, AccountsSnapshot
+from ccswap.quota_display import QuotaDirection, QuotaDisplay, QuotaLabels
 from ccswap.settings import AutoSwitchSettings
 from ccswap.usage_store import UsageEntry
 
@@ -76,8 +77,12 @@ def test_switches_to_the_healthiest_candidate_and_records_restart_warning(
     assert "Codex is running" in switch.warnings[0]
 
 
-def test_records_next_launch_warning_when_codex_is_not_running(tmp_path, monkeypatch):
-    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
+@pytest.mark.parametrize("running,hint", [
+    (False, "next time you start Codex"),
+    (None, "Couldn't tell whether Codex is running"),
+])
+def test_records_next_launch_warning_when_codex_is_not_running(tmp_path, monkeypatch, running, hint):
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: running)
     switcher = FakeCodexSwitcher(
         tmp_path, (_account("1", 95, active=True), _account("2", 20))
     )
@@ -91,7 +96,7 @@ def test_records_next_launch_warning_when_codex_is_not_running(tmp_path, monkeyp
     assert outcome is TickOutcome.SWITCHED
     switch = events[-1]
     assert len(switch.warnings) == 1
-    assert "next time you start Codex" in switch.warnings[0]
+    assert hint in switch.warnings[0]
 
 
 def test_does_not_switch_while_active_account_is_below_threshold(tmp_path):
@@ -393,6 +398,9 @@ def test_below_threshold_detail_without_overrides_keeps_historical_text(tmp_path
     )
     assert engine.tick() is TickOutcome.NO_ACTION
     assert events[-1].detail == "75% < 90%"
+    assert "24.6% left, switch at 10% left" in events[-1].human(QuotaDisplay(QuotaDirection.REMAINING))
+    assert "75.4% used, switch at 90% used" in events[-1].human(QuotaDisplay(labels=QuotaLabels.BOTH))
+    assert "24.6%, switch at 10%" in events[-1].human(QuotaDisplay(QuotaDirection.REMAINING, QuotaLabels.NONE))
 
 
 def test_best_ranks_candidates_by_distance_to_their_gates(tmp_path, monkeypatch):
@@ -412,23 +420,6 @@ def test_best_ranks_candidates_by_distance_to_their_gates(tmp_path, monkeypatch)
     # Polls continue reporting real quota headroom, not policy-adjusted values.
     assert events[0].headroom["2"] == 60
     assert events[0].headroom["3"] == 50
-
-
-def test_all_exhausted_reports_the_earliest_weekly_reset(tmp_path):
-    switcher = FakeCodexSwitcher(tmp_path, (
-        _weekly_account("1", 100, 5000, active=True, weekly_pct=100),
-        _weekly_account("2", 100, 3000, weekly_pct=100),
-        _weekly_account("3", 100, None, weekly_pct=100),
-    ))
-    events = []
-    engine = CodexAutoSwitchEngine(
-        switcher, AutoSwitchSettings(threshold=90), events.append, clock=lambda: 1000
-    )
-
-    assert engine.tick() is TickOutcome.BLOCKED
-
-    assert events[-1].kind == "all-exhausted"
-    assert events[-1].earliest_reset_at == "1970-01-01T00:50:00Z"
 
 
 def test_at_limit_does_not_bounce_to_an_account_above_the_threshold(tmp_path):
@@ -642,3 +633,57 @@ def test_agy_engine_shares_the_standby_ordering(tmp_path):
     ))
     assert _engine(switcher, [], strategy="best").tick() is TickOutcome.SWITCHED
     assert switcher.switched_to == ["3"]
+
+
+def _exhausted(number: str, resets: dict[str, str | None], *, active: bool = False) -> AccountSnapshot:
+    windows = {key: {"pct": 100.0, "resets_at": at} for key, at in resets.items()}
+    return replace(_account(number, 100, active=active), usage=UsageEntry(last_good=windows))
+
+
+@pytest.mark.parametrize("second,expected", [
+    # Account 2 waits for its later window; account 1's single window is sooner.
+    ({"five_hour": "2026-01-01T01:00:00Z", "seven_day": "2026-01-03T00:00:00Z"}, "2026-01-02T00:00:00Z"),
+    ({"five_hour": "2026-01-01T01:00:00Z"}, "2026-01-01T01:00:00Z"),
+    ({"five_hour": None}, None),  # an exhausted window with no reset time
+])
+def test_all_exhausted_reports_the_earliest_recovery(tmp_path, second, expected):
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp()
+    switcher = FakeCodexSwitcher(tmp_path, (
+        _exhausted("1", {"five_hour": "2026-01-02T00:00:00Z"}, active=True),
+        _exhausted("2", second),
+    ))
+    events = []
+    engine = CodexAutoSwitchEngine(switcher, AutoSwitchSettings(), events.append, clock=lambda: now)
+
+    assert engine.tick() is TickOutcome.BLOCKED
+    assert events[-1].kind == "all-exhausted"
+    assert events[-1].earliest_reset_at == expected
+
+
+@pytest.mark.parametrize("codex_threshold, outcome", [
+    (None, TickOutcome.NO_ACTION),  # threshold7d 98: 85% weekly is fine
+    (80, TickOutcome.SWITCHED),
+])
+def test_codex_threshold_gates_codex_weekly_on_its_own(
+    tmp_path, monkeypatch, codex_threshold, outcome
+):
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
+    switcher = FakeCodexSwitcher(tmp_path, (
+        _weekly_account("1", 10, 3000, active=True, weekly_pct=85),
+        _weekly_account("2", 10, 2000, weekly_pct=10),
+    ))
+    settings = AutoSwitchSettings(
+        threshold=90, threshold_7d=98, codex_threshold=codex_threshold
+    )
+    engine = CodexAutoSwitchEngine(
+        switcher, settings, lambda e: None, dry_run=True, clock=lambda: 1000
+    )
+    assert engine.tick() is outcome
+
+
+def test_codex_threshold_leaves_antigravity_on_threshold7d():
+    from ccswap.codex_autoswitch import _codex_gates
+
+    settings = AutoSwitchSettings(threshold_7d=98, codex_threshold=80)
+    assert _codex_gates(settings, "codex")["weekly"] == 80
+    assert _codex_gates(settings, "agy")["weekly"] == 98
