@@ -842,10 +842,11 @@ class TestRunCommand:
                 share=True,
                 share_history=None,
                 require_session=False,
+                *, quiet=False,
             ):
                 calls.append((
                     "run", identifier, claude_args, share, share_history,
-                    require_session,
+                    require_session, quiet,
                 ))
 
         with patch("ccswap.session.SessionManager", FakeSessionManager), \
@@ -862,23 +863,27 @@ class TestRunCommand:
 
     def test_run_dispatches_with_defaults(self):
         calls = self._dispatch(["run", "2"])
-        assert ("run", "2", [], True, None, False) in calls
+        assert ("run", "2", [], True, None, False, False) in calls
+
+    def test_run_quiet_flag(self):
+        calls = self._dispatch(["run", "2", "--quiet"])
+        assert ("run", "2", [], True, None, False, True) in calls
 
     def test_run_by_email(self):
         calls = self._dispatch(["run", "user@example.com"])
-        assert ("run", "user@example.com", [], True, None, False) in calls
+        assert ("run", "user@example.com", [], True, None, False, False) in calls
 
     def test_no_share_flag(self):
         calls = self._dispatch(["run", "2", "--no-share"])
-        assert ("run", "2", [], False, None, False) in calls
+        assert ("run", "2", [], False, None, False, False) in calls
 
     def test_share_history_flag(self):
         calls = self._dispatch(["run", "2", "--share-history"])
-        assert ("run", "2", [], True, True, False) in calls
+        assert ("run", "2", [], True, True, False, False) in calls
 
     def test_no_share_history_flag(self):
         calls = self._dispatch(["run", "2", "--no-share-history"])
-        assert ("run", "2", [], True, False, False) in calls
+        assert ("run", "2", [], True, False, False, False) in calls
 
     @pytest.mark.parametrize("stored", ["true", "false"])
     def test_share_history_setting_is_not_resolved_here(self, stored):
@@ -886,20 +891,20 @@ class TestRunCommand:
         one here is how a launcher ends up with its own idea of the default."""
         set_setting(self.backup_dir, "run.shareHistory", stored)
         calls = self._dispatch(["run", "2"])
-        assert ("run", "2", [], True, None, False) in calls
+        assert ("run", "2", [], True, None, False, False) in calls
 
     def test_require_session_flag(self):
         calls = self._dispatch(["run", "2", "--require-session"])
-        assert ("run", "2", [], True, None, True) in calls
+        assert ("run", "2", [], True, None, True, False) in calls
 
     def test_tail_forwarded_verbatim(self):
         calls = self._dispatch(["run", "2", "--", "--resume", "--model", "x"])
-        assert ("run", "2", ["--resume", "--model", "x"], True, None, False) in calls
+        assert ("run", "2", ["--resume", "--model", "x"], True, None, False, False) in calls
 
     def test_tail_may_contain_run_flags(self):
         """Args after `--` are NOT parsed by cswap, even if they look like ours."""
         calls = self._dispatch(["run", "2", "--", "--no-share"])
-        assert ("run", "2", ["--no-share"], True, None, False) in calls
+        assert ("run", "2", ["--no-share"], True, None, False, False) in calls
 
     def test_run_unknown_flag_errors(self, capsys):
         with patch.object(sys, "argv", ["claude-swap", "run", "2", "--bogus"]):
@@ -956,6 +961,7 @@ class TestRunCommand:
                 share=True,
                 share_history=None,
                 require_session=False,
+                *, quiet=False,
             ):
                 from ccswap.exceptions import SessionError
 
@@ -1211,6 +1217,7 @@ class TestSubcommandAliases:
                 share=True,
                 share_history=None,
                 require_session=False,
+                *, quiet=False,
             ):
                 calls.append((identifier, claude_args, share))
 
@@ -2309,6 +2316,7 @@ class TestRunAutoResolve:
                 share=True,
                 share_history=None,
                 require_session=False,
+                *, quiet=False,
             ):
                 calls.append(("run", identifier, claude_args, share, share_history))
 
@@ -2408,8 +2416,7 @@ class TestRunAutoResolve:
         repo.mkdir()
         backup = tmp_path / "backup"
         backup.mkdir()
-        if setting:
-            set_setting(backup, "run.autoPick", "true")
+        set_setting(backup, "run.autoPick", "true" if setting else "false")
         seq = {"accounts": {}, "sequence": []}
         if mapped:
             MappingStore(backup).set(repo, "work@co.com", "")
@@ -2492,6 +2499,303 @@ class TestRunAutoResolve:
             picked=("3", "x@y.com", 0, 31.0),
         )
         assert ("run", "2", [], True, None) in calls
+        pick.assert_not_called()
+
+    def test_explicit_auto_pick_flag_bypasses_mapping_and_quiet_silences_stderr(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        calls, pick = self._auto_pick_run(
+            tmp_path, monkeypatch, setting=False, mapped=True,
+            picked=("3", "x@y.com", 0, 31.0),
+            extra=["--auto-pick", "--quiet"],
+        )
+        assert ("run", "3", [], True, None) in calls
+        pick.assert_called_once()
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err == ""
+
+    def test_fail_closed_exits_3_when_no_account_has_room(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        with pytest.raises(SystemExit) as exc:
+            self._auto_pick_run(
+                tmp_path, monkeypatch, setting=False, mapped=False,
+                picked=None, extra=["--auto-pick", "--fail-closed", "--quiet"],
+            )
+        assert exc.value.code == 3
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "--fail-closed" in captured.err
+
+    def test_fail_closed_implies_auto_pick_in_unmapped_dir(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # run.autoPick off and no --auto-pick: --fail-closed must still pick an
+        # account when one has room and exit 3 when none does, never exec_default.
+        has_room = tmp_path / "has-room"
+        has_room.mkdir()
+        calls, pick = self._auto_pick_run(
+            has_room, monkeypatch, setting=False, mapped=False,
+            picked=("3", "x@y.com", 0, 31.0), extra=["--fail-closed"],
+        )
+        assert ("run", "3", [], True, None) in calls
+        assert not any(c[0] == "exec_default" for c in calls)
+        pick.assert_called_once()
+        assert pick.call_args.kwargs["fail_closed"] is True
+        capsys.readouterr()
+
+        no_room = tmp_path / "no-room"
+        no_room.mkdir()
+        with pytest.raises(SystemExit) as exc:
+            self._auto_pick_run(
+                no_room, monkeypatch, setting=False, mapped=False,
+                picked=None, extra=["--fail-closed"],
+            )
+        assert exc.value.code == 3
+        assert "--fail-closed" in capsys.readouterr().err
+
+    def test_run_fail_closed_setting_implies_auto_pick_in_unmapped_dir(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        from ccswap.settings import set_setting
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        set_setting(backup, "run.failClosed", "true")
+        calls = []
+        monkeypatch.chdir(repo)
+        with patch("ccswap.session.SessionManager", self._fake_manager(calls)), \
+             patch("ccswap.session.auto_pick_slot", return_value=None) as pick, \
+             patch("ccswap.cli.ClaudeAccountSwitcher",
+                   return_value=self._fake_switcher(backup, {"accounts": {}, "sequence": []})), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "run"]):
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+        assert exc.value.code == 3
+        pick.assert_called_once()
+        assert not any(c[0] == "exec_default" for c in calls)
+        assert "--fail-closed" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("picked,pick_error", [(None, None), (None, RuntimeError("boom"))])
+    def test_fail_closed_and_require_session_exits_3(
+        self, tmp_path, monkeypatch, capsys, picked, pick_error
+    ):
+        with pytest.raises(SystemExit) as exc:
+            self._auto_pick_run(
+                tmp_path, monkeypatch, setting=False, mapped=False,
+                picked=picked, pick_error=pick_error,
+                extra=["--fail-closed", "--require-session"],
+            )
+        assert exc.value.code == 3
+        assert "--fail-closed" in capsys.readouterr().err
+
+    def test_quiet_suppresses_real_session_manager_run_notices_but_keeps_warnings(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        from ccswap import session as session_mod
+
+        class _ExecCalled(Exception):
+            def __init__(self, claude_bin, claude_args, env):
+                self.claude_bin = claude_bin
+                self.claude_args = claude_args
+                self.env = env
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        seq = {
+            "accounts": {
+                "1": {"email": "active@x.com", "organizationUuid": "org-1", "organizationName": ""},
+                "2": {"email": "other@x.com", "organizationUuid": "org-2", "organizationName": ""},
+            },
+            "sequence": [1, 2],
+        }
+        sw = self._fake_switcher(backup, seq)
+        sw.resolve_account.side_effect = lambda ident: (
+            ("1", "active@x.com", "org-1") if ident == "1" else ("2", "other@x.com", "org-2")
+        )
+        sw._account_kind.return_value = "oauth"
+        sw._get_current_account.return_value = ("active@x.com", "org-1")
+
+        def fake_exec(self, claude_bin, claude_args, env):
+            raise _ExecCalled(claude_bin, claude_args, env)
+
+        monkeypatch.chdir(repo)
+        monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+        monkeypatch.setattr(session_mod.shutil, "which", lambda name: "/usr/local/bin/claude")
+        monkeypatch.setattr(session_mod.SessionManager, "_exec", fake_exec)
+        monkeypatch.setattr(
+            session_mod.SessionManager, "_default_login_signed_out", lambda self: False
+        )
+        monkeypatch.setattr(
+            session_mod.SessionManager, "setup_session",
+            lambda self, ident, share, share_history=None, quiet=False: (backup / "sessions" / "2", "2", "other@x.com"),
+        )
+
+        # Direct-launch fast path (active account): --quiet suppresses the direct-launch notice.
+        with patch("ccswap.cli.ClaudeAccountSwitcher", return_value=sw), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "run", "1", "--quiet"]):
+            with pytest.raises(_ExecCalled) as exc:
+                cli.main()
+        assert "CLAUDE_CONFIG_DIR" not in exc.value.env
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err == ""
+
+        # Direct-launch without --quiet prints the direct-launch notice on stderr.
+        with patch("ccswap.cli.ClaudeAccountSwitcher", return_value=sw), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "run", "1"]):
+            with pytest.raises(_ExecCalled):
+                cli.main()
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "launching claude directly" in captured.err
+
+        # Session-mode path (non-active account): --quiet suppresses the launch banner.
+        with patch("ccswap.cli.ClaudeAccountSwitcher", return_value=sw), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "run", "2", "--quiet"]):
+            with pytest.raises(_ExecCalled) as exc:
+                cli.main()
+        assert exc.value.env["CLAUDE_CONFIG_DIR"] == str(backup / "sessions" / "2")
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err == ""
+
+        # Auto-pick path with --quiet: suppresses both the picked line and real SessionManager banner.
+        with patch("ccswap.cli.ClaudeAccountSwitcher", return_value=sw), \
+             patch("ccswap.session.auto_pick_slot", return_value=("2", "other@x.com", 0, 25.0)), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "run", "--auto-pick", "--quiet"]):
+            with pytest.raises(_ExecCalled):
+                cli.main()
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err == ""
+
+        # Session-mode without --quiet prints the launch banner on stderr.
+        with patch("ccswap.cli.ClaudeAccountSwitcher", return_value=sw), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "run", "2"]):
+            with pytest.raises(_ExecCalled):
+                cli.main()
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "Launching" in captured.err
+        assert "[session mode]" in captured.err
+
+        # Warnings still print even with --quiet (e.g., CLAUDE_CONFIG_DIR override warning).
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "preset"))
+        monkeypatch.setattr(
+            session_mod.SessionManager, "_default_login_identity",
+            staticmethod(lambda: ("active@x.com", "org-1")),
+        )
+        with patch("ccswap.cli.ClaudeAccountSwitcher", return_value=sw), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "run", "2", "--quiet"]):
+            with pytest.raises(_ExecCalled):
+                cli.main()
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "CLAUDE_CONFIG_DIR is already set" in captured.err
+        assert "Launching" not in captured.err
+
+    def test_quiet_keeps_removed_mapped_account_warning(self, tmp_path, monkeypatch, capsys):
+        from ccswap.mappings import MappingStore
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        MappingStore(backup).set(repo, "ghost@co.com", "")
+        calls = []
+        monkeypatch.chdir(repo)
+        with patch("ccswap.session.SessionManager", self._fake_manager(calls)), \
+             patch("ccswap.cli.ClaudeAccountSwitcher",
+                   return_value=self._fake_switcher(backup, {"accounts": {}, "sequence": []})), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "run", "--quiet"]):
+            cli.main()
+        assert ("exec_default", []) in calls
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "ghost@co.com" in captured.err
+
+    def test_quiet_help_mentions_warnings_and_errors_still_print(self, capsys):
+        with patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "run", "--help"]):
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+        assert exc.value.code == 0
+        out = " ".join(capsys.readouterr().out.split())
+        assert "Hide informational notices" in out
+        assert "warnings and errors still print" in out
+
+    def test_fail_closed_busy_lease_lock_still_launches_picked_account(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        from ccswap import session as session_mod
+        from ccswap.exceptions import LockError
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        sw = self._fake_switcher(backup, {"accounts": {}, "sequence": []})
+        sw.switchable_account_numbers.return_value = ["1", "2"]
+        sw.account_kind_for.return_value = "oauth"
+        sw.account_identity.side_effect = lambda n: {"email": f"{n}@x.com"}
+        sw.live_session_starts_for.return_value = []
+        sw._get_sequence_data_migrated.return_value = {}
+        sw._find_account_slot.return_value = None
+        sw.usage_entries_by_account.return_value = {
+            "1": MagicMock(decision_value=lambda: {"five_hour": {"pct": 95.0}}, last_good=None),
+            "2": MagicMock(decision_value=lambda: {"five_hour": {"pct": 30.0}}, last_good=None),
+        }
+
+        class BusyLock:
+            def __init__(self, path, timeout=10.0):
+                pass
+
+            def __enter__(self):
+                raise LockError("Failed to acquire lock - another instance may be running")
+
+            def __exit__(self, *args):
+                return False
+
+        calls = []
+        fake_mgr = self._fake_manager(calls)
+        fake_mgr._default_login_identity = staticmethod(lambda: None)
+        monkeypatch.chdir(repo)
+        monkeypatch.setattr(session_mod, "FileLock", BusyLock)
+        monkeypatch.setattr(session_mod, "list_sessions", lambda d=None: [])
+        with patch("ccswap.session.SessionManager", fake_mgr), \
+             patch("ccswap.cli.ClaudeAccountSwitcher", return_value=sw), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(
+                 sys, "argv", ["claude-swap", "run", "--auto-pick", "--fail-closed", "--quiet"]
+             ):
+            cli.main()
+        assert ("run", "2", [], True, None) in calls
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err == ""
+
+    def test_fail_closed_passes_through_version_probe_without_picking(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        calls, pick = self._auto_pick_run(
+            tmp_path, monkeypatch, setting=True, mapped=False,
+            picked=None, extra=["--auto-pick", "--fail-closed", "--quiet", "--", "--version"],
+        )
+        assert ("exec_default", ["--version"]) in calls
         pick.assert_not_called()
 
     def test_removed_account_falls_back_with_warning(self, tmp_path, monkeypatch, capsys):
