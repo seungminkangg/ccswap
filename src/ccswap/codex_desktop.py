@@ -39,6 +39,8 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -67,6 +69,8 @@ RESUME_MAX = 5  # Threads per restart; each one spends the new account's quota.
 RESUME_LEDGER = "resumed_turns.json"
 RESUME_TAKE_S = 20.0  # How long one thread may take to leave the queue.
 _LEDGER_KEEP_S = 7 * 86400.0
+# Codex holds auth.lock only for a local load-compare-save, never a request.
+AUTH_LOCK_S = 5.0
 
 
 @dataclass(frozen=True)
@@ -285,6 +289,28 @@ def stop_idle_daemon(home: Path, pids: list[int]) -> bool:
     _logger.info("Stopped Codex's idle app-server daemon (PID %s) for an account switch",
                  ", ".join(map(str, pids)))
     return True
+
+
+@contextmanager
+def auth_lock(home: Path) -> Iterator[None]:
+    """Hold Codex's own ``$CODEX_HOME/auth.lock`` around an ``auth.json`` switch.
+
+    Codex takes an exclusive flock on that file (created if missing) for every
+    token-refresh commit, so holding it keeps a refresh from interleaving with
+    ccswap's read-check-write. A lock that stays busy is a warning, not a hang.
+    """
+    lock = FileLock(home / "auth.lock", timeout=AUTH_LOCK_S)
+    try:
+        held = lock.acquire()
+    except OSError:
+        held = False
+    if not held:
+        _logger.warning("Codex auth.lock in %s stayed busy for %.0fs; switching without it",
+                        home, AUTH_LOCK_S)
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 # ---- activity --------------------------------------------------------------

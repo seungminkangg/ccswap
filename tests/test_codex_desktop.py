@@ -474,6 +474,47 @@ def test_marker_holds_no_credentials(accounts, mac, monkeypatch):
         assert codex_desktop._marker_path(switcher).parent.stat().st_mode & 0o077 == 0
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="flock")
+def test_auth_json_is_written_under_codex_own_auth_lock(accounts, monkeypatch):
+    # codex-rs login/src/auth/storage.rs lock_for_write: flock(LOCK_EX) on
+    # $CODEX_HOME/auth.lock around every refresh's load-compare-save.
+    import fcntl
+
+    switcher, home = accounts
+    switcher.restart_desktop = False
+    real, seen = switcher._write_json, []
+
+    def spy(path, data):
+        if path == switcher.auth_file:
+            with open(home / "auth.lock", "a") as probe:
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    seen.append("free")
+                except BlockingIOError:
+                    seen.append("held")
+        return real(path, data)
+
+    monkeypatch.setattr(switcher, "_write_json", spy)
+    assert switcher.switch_to("1", json_output=True)["switched"]
+    assert seen == ["held"]
+
+
+def test_busy_codex_auth_lock_delays_the_switch_then_warns(accounts, monkeypatch, caplog):
+    switcher, home = accounts
+    switcher.restart_desktop = False
+    monkeypatch.setattr(codex_desktop, "AUTH_LOCK_S", 0.05)
+    caplog.set_level(logging.WARNING, logger="ccswap")
+    holder = codex_desktop.FileLock(home / "auth.lock")
+    assert holder.acquire()
+    try:
+        result = switcher.switch_to("1", json_output=True)
+    finally:
+        holder.release()
+
+    assert result["switched"] and _live(home) == _auth("one@example.com", "acct-1")
+    assert "auth.lock" in caplog.text
+
+
 def test_setting_enables_the_handoff_for_new_switchers(tmp_path, monkeypatch):
     backup = tmp_path / "backup"
     monkeypatch.setattr(codex, "get_backup_root", lambda: backup)

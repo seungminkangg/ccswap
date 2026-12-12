@@ -802,10 +802,11 @@ class CodexAccountSwitcher:
         from ccswap.codex_session import (
             auth_fingerprint, default_write_decision, extract_identity, with_baseline,
         )
+        from ccswap.codex_desktop import auth_lock
         from ccswap.exceptions import SessionError
 
         del force
-        with FileLock(self.lock_file):
+        with FileLock(self.lock_file), auth_lock(self.codex_home):
             data = self._read_sequence()
             number = self._resolve(identifier, data)
             target = data["accounts"][number]
