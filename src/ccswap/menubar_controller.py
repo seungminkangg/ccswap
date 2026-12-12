@@ -405,7 +405,8 @@ class MenuBarController:
             fresh = load_settings(self.backup_root)  # `ccswap config set`, no relaunch needed
             for pid, state in self.states.items():
                 if state.engine is not None and state.engine.settings != fresh:
-                    self.restart_engine(pid)
+                    # Codex/Antigravity read settings each tick; a restart could outwait a handoff.
+                    state.engine.apply_gates(fresh) if pid != "claude" else self.restart_engine(pid)
         note, self._claude_note = self._claude_note, None
         if note is not None:
             ok, message = note

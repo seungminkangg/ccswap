@@ -1425,7 +1425,13 @@ def test_engine_hold_notifies_once_per_hold_and_the_handoff_sums_up(env):  # noq
     ]
 
 
-def test_config_set_restarts_the_engines_whose_settings_changed(env):  # noqa: F811
+def test_config_set_reaches_a_running_codex_engine_without_a_restart(env, monkeypatch):  # noqa: F811
+    # A restart waits at most 120 s for the running tick, and an at-limit
+    # handoff tick can run longer; the new engine then stops for good.
+    from tests.test_menubar_controller import FakeEngine
+
+    monkeypatch.setattr(FakeEngine, "apply_gates",
+                        lambda self, settings: setattr(self, "settings", settings), raising=False)
     ctl = env.ctl
     ctl._spawn = lambda fn, *a: None
     ctl.set_auto("codex", True)  # Writes settings.json too.
@@ -1437,5 +1443,5 @@ def test_config_set_restarts_the_engines_whose_settings_changed(env):  # noqa: F
     set_setting(env.root, "autoswitch.codexThreshold", "70")  # `ccswap config set`
     ctl.tick()
 
-    engine = ctl.states["codex"].engine
-    assert first.stopped and engine is not first and engine.settings.codex_threshold == 70
+    assert ctl.states["codex"].engine is first and not first.stopped
+    assert first.settings.codex_threshold == 70
