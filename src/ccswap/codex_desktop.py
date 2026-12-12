@@ -877,6 +877,8 @@ def switch_with_desktop(
                 failure = f"could not record the handoff ({exc.__class__.__name__})"
         if failure is None:
             after = scan_desktop(switcher.codex_home)  # Immediately before the write.
+            if urgent:  # A Codex CLI started during the quit keeps the old login too.
+                shared = sorted({*shared, *after.others})
             failure = ("Codex desktop reopened during the switch" if after.apps
                        else after.problem(shared))
         if failure:

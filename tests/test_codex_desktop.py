@@ -306,6 +306,31 @@ def test_urgent_switch_goes_through_a_sharing_codex_cli_with_a_warning(accounts,
     assert _live(home) == _auth("one@example.com", "acct-1")
 
 
+def test_urgent_switch_goes_through_a_codex_cli_started_during_the_quit(accounts, mac):
+    # Aborting here relaunched the app on the spent login after the quit had
+    # already cut off every running turn; the new CLI keeps the old login just
+    # like the ones open before the quit.
+    switcher, home = accounts
+    mac.start_app()
+    mac.spawn_cli(None)
+    mac.quit_leaving(lambda p: False)
+    original, late = mac.run_override, []
+
+    def run(argv, **kw):
+        result = original(argv, **kw)
+        if argv[0] == "osascript":
+            late.append(mac.spawn_cli(None))  # A `codex exec` from a swarm.
+        return result
+
+    mac.run_override = run
+
+    result = switcher.switch_to("1", json_output=True, urgent=True)
+
+    assert result["switched"] and result["desktop"]["state"] == "restarted"
+    assert late[0] in result["desktop"]["otherCodexPids"]
+    assert _live(home) == _auth("one@example.com", "acct-1")
+
+
 def test_auto_switch_at_the_limit_goes_through_a_sharing_codex_cli(accounts, mac, monkeypatch):
     switcher, _home = accounts
     mac.start_app()
