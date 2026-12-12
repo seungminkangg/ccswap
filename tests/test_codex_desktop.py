@@ -987,6 +987,66 @@ def test_a_thread_whose_turns_carry_its_rollout_history_id_is_continued(accounts
     assert sent() == [_queue("split"), ["open", "-g", "codex://threads/wake/split"]]
 
 
+def test_a_turn_that_starts_during_the_quit_is_continued_too(accounts, mac, sent):
+    switcher, home = accounts
+    set_setting(switcher.backup_dir, "codex.resumeAfterRestart", "true")
+    _threads(home, ("late", 0, "completed", None, 600, {}))
+    mac.start_app()
+
+    def app(argv):
+        if argv[0] == "osascript":  # A queued item drained just as the quit began.
+            _start_turn(home, "late")
+            _quit_cuts(home)
+
+    mac.on_run = app
+
+    result = switcher.switch_to("1", json_output=True, urgent=True)
+
+    assert [(p["id"], p["turn"]) for p in result["resumed"]] == [("late", "late-1")]
+
+
+def test_turns_cut_off_by_a_handoff_that_did_not_reopen_are_continued_by_the_next(
+        accounts, mac, sent):
+    switcher, home = accounts
+    set_setting(switcher.backup_dir, "codex.resumeAfterRestart", "true")
+    _threads(home, ("user", 0, "inProgress", None, 60, {}))
+    mac.start_app()
+    mac.launch_ok = False
+    mac.on_run = lambda argv: argv[0] == "osascript" and _quit_cuts(home)
+
+    assert switcher.switch_to("1", json_output=True, urgent=True)["desktop"]["state"] == \
+        "relaunch-failed"
+    assert sent() == []
+
+    mac.launch_ok = True
+    mac.start_app()  # The owner reopens Codex by hand.
+    result = switcher.switch_to("2", json_output=True, urgent=True)
+
+    assert [(p["id"], p["reason"]) for p in result["resumed"]] == [("user", "interrupted")]
+    assert [c[3] for c in sent() if c[0] == "/fake/codex"] == ["user"]
+
+
+def test_a_cut_off_turn_whose_queue_failed_is_retried_at_the_next_restart(accounts, mac, sent):
+    switcher, home = accounts
+    set_setting(switcher.backup_dir, "codex.resumeAfterRestart", "true")
+    _threads(home, ("user", 0, "inProgress", None, 60, {}))
+    mac.start_app()
+
+    def app(argv):
+        if argv[0] == "osascript":
+            _quit_cuts(home)
+        elif argv == _queue("user"):
+            raise subprocess.CalledProcessError(1, argv)
+
+    mac.on_run = app
+    result = switcher.switch_to("1", json_output=True, urgent=True)
+    assert [(p["id"], p["status"]) for p in result["resumed"]] == [("user", "failed")]
+
+    mac.on_run = None
+    assert [p["id"] for p in codex_desktop.resume_threads(switcher, BUNDLE)] == ["user"]
+    assert [c[3] for c in sent() if c[0] == "/fake/codex"] == ["user", "user"]
+
+
 def test_unanswered_wake_falls_back_and_a_failed_queue_is_retried(accounts, mac, sent):
     switcher, home = accounts
     set_setting(switcher.backup_dir, "codex.resumeAfterRestart", "true")
@@ -1041,11 +1101,24 @@ def test_recovery_continues_the_turns_an_interrupted_handoff_captured(accounts, 
     switcher, home = accounts
     set_setting(switcher.backup_dir, "codex.resumeAfterRestart", "true")
     _threads(home, ("user", 0, "interrupted", None, 30, {}))
-    codex_desktop._write_marker(switcher, phase="switching", bundle=BUNDLE, to=1,
-                                inflight=[["user", "user-0"], "junk"])
+    codex_desktop._write_marker(switcher, phase="switching", bundle=BUNDLE, to=2,
+                                inflight=[["user", "user-0"], "junk"])  # Account 2 is live.
 
     assert "Reopened" in codex_desktop.recover_pending(switcher)
     assert sent()[0] == _queue("user")
+
+
+def test_recovery_before_the_login_moved_leaves_the_turns_to_the_next_switch(
+        accounts, mac, sent):
+    # A continue on the old, spent login only fails again with usageLimitExceeded.
+    switcher, home = accounts
+    set_setting(switcher.backup_dir, "codex.resumeAfterRestart", "true")
+    _threads(home, ("user", 0, "interrupted", None, 30, {}))
+    codex_desktop._write_marker(switcher, phase="closed", bundle=BUNDLE, to=1,
+                                inflight=[["user", "user-0"]])
+
+    assert "Reopened" in codex_desktop.recover_pending(switcher)
+    assert sent() == []
 
 
 def test_desktop_status_lists_the_threads_a_handoff_would_continue(accounts, mac):

@@ -24,9 +24,11 @@ With ``codex.resumeAfterRestart`` the threads the usage limit stopped and the
 turns the quit interrupted are continued afterwards (:func:`resume_threads`):
 one ``continue`` each, queued with the bundled ``codex queue`` and woken by
 deep link so the app itself sends it, recorded once queued so it is never
-sent twice. A small marker file records an in-flight handoff (bundle path,
-slot number and the recorded thread/turn ids, no secrets) so an interrupted
-ccswap reopens the app once instead of leaving it closed.
+sent twice. The interrupted turns are kept on disk for 6 hours, so a restart
+that fails or is cut short leaves them to the next one. A small marker file
+records an in-flight handoff (bundle path, slot number and the recorded
+thread/turn ids, no secrets) so an interrupted ccswap reopens the app once
+instead of leaving it closed.
 """
 
 from __future__ import annotations
@@ -42,7 +44,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -71,6 +73,7 @@ RESUME_WINDOW_S = 6 * 3600.0  # Older limit stops are left to the user.
 # at-limit handoff cut off 14 turns at once.
 RESUME_MAX = 20
 RESUME_LEDGER = "resumed_turns.json"
+RESUME_PENDING = "interrupted_turns.json"  # Turns a quit cut off, kept until continued.
 # Once for all threads, before a turn the quit interrupted gets a continue: the
 # relaunched app continues some by itself (active-goal threads 32 s after the
 # 2026-12-10 23:33 relaunch; every top-level thread back within 70 s at 21:28).
@@ -444,21 +447,24 @@ _TOP_LEVEL = r"""
       AND COALESCE(thread_source, '') NOT IN ('agent_created_thread', 'subagent')"""
 
 
-def inflight_threads(home: Path, since: float) -> list[tuple[str, str]]:
+def inflight_threads(home: Path, since: float, cut_since: float = float("inf")
+                     ) -> list[tuple[str, str]]:
     """(thread, turn) running in top-level threads since ``since``, newest first.
 
     The :func:`desktop_activity` rule, minus a row its thread has since moved
-    past (a killed turn stays ``inProgress`` for good).
+    past (a killed turn stays ``inProgress`` for good), plus the turns marked
+    ``interrupted`` from ``cut_since`` on (what a quit begun then cut off).
     """
     history, state = _latest_db(home, "thread_history"), _latest_db(home, "state")
     if history is None or state is None:
         return []
     turns = _query(history, """
         SELECT t.thread_id, t.turn_id FROM thread_turns t
-        WHERE t.status = 'inProgress' AND t.started_at >= ?
+        WHERE t.started_at >= ? AND (t.status = 'inProgress'
+                                     OR t.status = 'interrupted' AND t.completed_at >= ?)
           AND NOT EXISTS (SELECT 1 FROM thread_turns n WHERE n.thread_id = t.thread_id
                           AND n.rollout_ordinal > t.rollout_ordinal)
-        ORDER BY t.started_at DESC""", (int(since),))
+        ORDER BY t.started_at DESC""", (int(since), cut_since))
     return [(thread, turn) for thread, turn in turns if _query(state, _TOP_LEVEL, (thread,))]
 
 
@@ -527,6 +533,39 @@ def _resume_plan(home: Path, ledger: dict, inflight: Iterable[tuple[str, str]], 
     return plan[:RESUME_MAX], {why: ids for why, ids in left.items() if ids}
 
 
+def _pending(switcher: CodexAccountSwitcher, now: float) -> list[list]:
+    """[thread, turn, at] a quit cut off in the last RESUME_WINDOW_S and still
+    stopped there (a thread continued since, by hand or by the app, drops out)."""
+    history = _latest_db(switcher.codex_home, "thread_history")
+    try:
+        rows = json.loads((switcher.provider_dir / RESUME_PENDING).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if history is None or not isinstance(rows, list):
+        return []
+    return [r for r in rows if isinstance(r, list) and len(r) == 3
+            and isinstance(r[2], (int, float)) and now - r[2] < RESUME_WINDOW_S
+            and _turn(history, str(r[0]), str(r[1])) == ("interrupted", False)]
+
+
+def _remember_cut(switcher: CodexAccountSwitcher, app: DesktopApp,
+                  inflight: list[tuple[str, str]], quit_at: float) -> list[tuple[str, str]]:
+    """``inflight`` plus what the quit marked interrupted (a turn can start after
+    ``inflight`` was read), kept on disk until a restart continues it: a handoff
+    that fails, or never gets to :func:`resume_threads`, leaves it to the next."""
+    with suppress(sqlite3.Error):
+        inflight = list(dict.fromkeys([*map(tuple, inflight), *inflight_threads(
+            switcher.codex_home, app.started, int(quit_at))]))
+    try:
+        now = time.time()
+        rows = _pending(switcher, now)
+        rows += [[*pair, now] for pair in inflight if [*pair] not in [r[:2] for r in rows]]
+        atomic_write_json(switcher.provider_dir / RESUME_PENDING, rows)
+    except (OSError, sqlite3.Error):
+        _logger.warning("could not record the Codex turns the restart cut off", exc_info=True)
+    return inflight
+
+
 def _bundled_cli(bundle: str) -> str | None:
     """The desktop's own CLI (same version as the app-server), else PATH codex."""
     cli = Path(bundle) / "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
@@ -571,7 +610,8 @@ def resume_threads(switcher: CodexAccountSwitcher, bundle: str,
     ledger_path = switcher.provider_dir / RESUME_LEDGER
     now = time.time()
     ledger = _read_ledger(ledger_path, now)
-    plan, left = _resume_plan(home, ledger, inflight, now)
+    plan, left = _resume_plan(
+        home, ledger, [*inflight, *(r[:2] for r in _pending(switcher, now))], now)
     if left:
         _logger.warning("Codex resume leaves threads alone: %s", "; ".join(
             f"{len(ids)} {why} ({', '.join(ids)})" for why, ids in left.items()))
@@ -666,7 +706,10 @@ def recover(switcher: CodexAccountSwitcher) -> str | None:
             or scan_desktop(switcher.codex_home).apps):
         return None
     relaunched = launch_app(bundle, switcher.codex_home)
-    if relaunched is not None and switcher.resume_after_restart:
+    # Before the login moved a continue only fails on the spent login again; the
+    # cut-off turns stay on disk for the switch that follows (_remember_cut).
+    if (relaunched is not None and switcher.resume_after_restart
+            and switcher.current_account_number() == str(marker.get("to"))):
         inflight = [tuple(pair) for pair in marker.get("inflight") or ()
                     if isinstance(pair, list) and len(pair) == 2
                     and all(isinstance(part, str) for part in pair)]
@@ -709,7 +752,8 @@ def _plan_now(switcher: CodexAccountSwitcher, app: DesktopApp) -> tuple[int, lis
     try:
         inflight = inflight_threads(home, app.started)
         return len(inflight), _resume_plan(
-            home, _read_ledger(switcher.provider_dir / RESUME_LEDGER, now), inflight, now)[0]
+            home, _read_ledger(switcher.provider_dir / RESUME_LEDGER, now),
+            [*inflight, *(r[:2] for r in _pending(switcher, now))], now)[0]
     except sqlite3.Error:
         return 0, []
 
@@ -814,8 +858,8 @@ def switch_with_desktop(
         # Everything _switch_auth could refuse, checked before costing a restart.
         switcher._switch_preflight(identifier)
 
-        # Recorded before the quit and kept in the marker, so the turns it cuts
-        # off are continued after the restart, or by recover() after a crash.
+        # Recorded before the quit, completed after it and kept on disk, so the
+        # turns it cuts off are continued after this restart or a later one.
         try:
             inflight = inflight_threads(switcher.codex_home, app.started)
         except sqlite3.Error:
@@ -823,8 +867,10 @@ def switch_with_desktop(
         handoff = {"bundle": app.bundle, "to": int(number), "inflight": inflight}
         _logger.info("Codex desktop handoff to Account %s: quitting %s (%s; %d top-level "
                      "turn(s) running)", number, app.bundle, detail or state, len(inflight))
+        quit_at = time.time()
         failure = quit_app(app)
         if failure is None:
+            handoff["inflight"] = inflight = _remember_cut(switcher, app, inflight, quit_at)
             try:
                 _write_marker(switcher, phase="closed", **handoff)
             except OSError as exc:
