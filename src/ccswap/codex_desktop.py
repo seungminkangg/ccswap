@@ -8,23 +8,25 @@ does nothing until a restart, and a stale writer could even put the old login
 back. The handoff here is:
 
 1. find exactly one running desktop instance of this user, and wait while
-   another Codex process outside it shares the same ``CODEX_HOME``;
+   another Codex process outside it shares the same ``CODEX_HOME`` (not at the
+   limit: those sessions then keep the old login until restarted);
 2. wait while any turn started in this app lifetime is still ``inProgress`` in
    Codex's thread history (or the history was written moments ago, or cannot
-   be read) -- idle is never assumed;
-3. ask the app to quit normally (Apple Event, like Cmd-Q) and wait for it and
-   every child it had to exit -- no signals, no kill;
+   be read) -- idle is never assumed, except at the limit;
+3. record the top-level turns still running, ask the app to quit normally
+   (Apple Event, like Cmd-Q) and wait for it and every child it had to exit --
+   no signals, no kill;
 4. switch ``auth.json`` with the regular locked/lineage-checked
    :meth:`CodexAccountSwitcher._switch_auth`;
 5. reopen exactly the bundle that was running and confirm the selected login.
 
-Only an idle app is restarted, so no running turn is cut off. Threads whose
-last turn the usage limit had already stopped are continued afterwards only with
-``codex.resumeAfterRestart``: each such turn gets one ``continue`` queued with
-the bundled ``codex queue`` and the thread opened by deep link, so the app
-itself sends it; recorded first so it is never sent twice. A small marker file
-records an in-flight handoff (bundle path and slot numbers only, no secrets) so
-an interrupted ccswap reopens the app once instead of leaving it closed.
+With ``codex.resumeAfterRestart`` the threads the usage limit stopped and the
+turns the quit interrupted are continued afterwards (:func:`resume_threads`):
+one ``continue`` each, queued with the bundled ``codex queue`` and woken by
+deep link so the app itself sends it, recorded once queued so it is never
+sent twice. A small marker file records an in-flight handoff (bundle path,
+slot number and the recorded thread/turn ids, no secrets) so an interrupted
+ccswap reopens the app once instead of leaving it closed.
 """
 
 from __future__ import annotations
@@ -39,7 +41,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -65,8 +67,15 @@ QUIET_S = 60.0
 _POLL_S = 0.5
 RESUME_PROMPT = "continue"
 RESUME_WINDOW_S = 6 * 3600.0  # Older limit stops are left to the user.
-RESUME_MAX = 5  # Threads per restart; each one spends the new account's quota.
+# Threads per restart; each spends the new account's quota. The 2026-12-10
+# at-limit handoff cut off 14 turns at once.
+RESUME_MAX = 20
 RESUME_LEDGER = "resumed_turns.json"
+# Once for all threads, before a turn the quit interrupted gets a continue: the
+# relaunched app continues some by itself (active-goal threads 32 s after the
+# 2026-12-10 23:33 relaunch; every top-level thread back within 70 s at 21:28).
+RESUME_GRACE_S = 75.0
+RESUME_WAKE_S = 30.0  # A woken thread started its queued turn within 2 s (2026-12-12).
 RESUME_TAKE_S = 20.0  # How long one thread may take to leave the queue.
 _LEDGER_KEEP_S = 7 * 86400.0
 # Codex holds auth.lock only for a local load-compare-save, never a request.
@@ -421,28 +430,96 @@ def _query(db: Path, sql: str, args: tuple) -> list[tuple]:
         con.close()
 
 
-def stopped_threads(home: Path, now: float | None = None) -> list[tuple[str, str]]:
-    """(thread, turn) whose latest turn hit the usage limit recently.
+# A thread a handoff may continue is a top-level desktop thread: a subagent is
+# continued by its parent, and agent-created threads and CLI runs are not the
+# desktop's to restart. Returns (archived, title).
+_TOP_LEVEL = """
+    SELECT archived, substr(COALESCE(NULLIF(name, ''), title), 1, 80) FROM threads
+    WHERE id = ? AND source NOT LIKE '%"subagent"%' AND source NOT IN ('cli', 'exec')
+      AND COALESCE(thread_source, '') NOT IN ('agent_created_thread', 'subagent')"""
 
-    Archived and subagent threads are left alone; a subagent is continued by
-    its parent.
+
+def inflight_threads(home: Path, since: float) -> list[tuple[str, str]]:
+    """(thread, turn) running in top-level threads since ``since``, newest first.
+
+    The :func:`desktop_activity` rule, minus a row its thread has since moved
+    past (a killed turn stays ``inProgress`` for good).
     """
-    now = time.time() if now is None else now
     history, state = _latest_db(home, "thread_history"), _latest_db(home, "state")
     if history is None or state is None:
         return []
     turns = _query(history, """
         SELECT t.thread_id, t.turn_id FROM thread_turns t
+        WHERE t.status = 'inProgress' AND t.started_at >= ?
+          AND NOT EXISTS (SELECT 1 FROM thread_turns n WHERE n.thread_id = t.thread_id
+                          AND n.rollout_ordinal > t.rollout_ordinal)
+        ORDER BY t.started_at DESC""", (int(since),))
+    return [(thread, turn) for thread, turn in turns if _query(state, _TOP_LEVEL, (thread,))]
+
+
+def _turn(history: Path, thread: str, turn: str) -> tuple[str | None, bool]:
+    """(status of ``turn``, whether its thread has started a later turn)."""
+    rows = _query(history, """
+        SELECT t.status, EXISTS (SELECT 1 FROM thread_turns n WHERE n.thread_id = t.thread_id
+                                 AND n.rollout_ordinal > t.rollout_ordinal)
+        FROM thread_turns t WHERE t.thread_id = ? AND t.turn_id = ?""", (thread, turn))
+    return (rows[0][0], bool(rows[0][1])) if rows else (None, False)
+
+
+def _read_ledger(path: Path, now: float) -> dict[str, float]:
+    try:
+        ledger = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        ledger = {}
+    return {turn: at for turn, at in (ledger.items() if isinstance(ledger, dict) else ())
+            if isinstance(at, (int, float)) and now - at < _LEDGER_KEEP_S}
+
+
+def _resume_plan(home: Path, ledger: dict, inflight: Iterable[tuple[str, str]], now: float
+                 ) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
+    """Threads a restart continues, and the ones it leaves alone by reason.
+
+    Candidates are threads whose latest turn hit the usage limit, then the
+    ``inflight`` (thread, turn) pairs a quit interrupts. A turn already in the
+    ledger, an active /goal (the app continues those itself) and anything not
+    top-level are skipped silently.
+    """
+    history, state = _latest_db(home, "thread_history"), _latest_db(home, "state")
+    if history is None or state is None:
+        return [], {}
+    goals = _latest_db(home, "goals")
+    try:
+        goals = {row[0] for row in _query(
+            goals, "SELECT thread_id FROM thread_goals WHERE status = 'active'", ())} if goals else set()
+    except sqlite3.Error:
+        goals = set()  # Unknown goals cost at most a duplicate continue.
+    stops = [(thread, turn, "limit", at) for thread, turn, at in _query(history, """
+        SELECT t.thread_id, t.turn_id, t.completed_at FROM thread_turns t
         WHERE t.status = 'failed'
           AND json_extract(t.error_json, '$.codexErrorInfo') = 'usageLimitExceeded'
           AND t.completed_at >= ?
           AND t.rollout_ordinal = (SELECT MAX(rollout_ordinal) FROM thread_turns
                                    WHERE thread_id = t.thread_id)
-        ORDER BY t.completed_at DESC""", (int(now - RESUME_WINDOW_S),))
-    return [(thread, turn) for thread, turn in turns if _query(state, """
-        SELECT 1 FROM threads
-        WHERE id = ? AND archived = 0 AND source NOT LIKE '%"subagent"%'
-          AND COALESCE(thread_source, '') != 'agent_created_thread'""", (thread,))]
+        ORDER BY t.completed_at DESC""", (int(now - _LEDGER_KEEP_S),))]
+    stops += [(thread, turn, "interrupted", now) for thread, turn in inflight]
+    plan: list[dict[str, Any]] = []
+    left: dict[str, list[str]] = {"archived": [], "stopped over 6 h ago": []}
+    seen = set()
+    for thread, turn, reason, at in stops:
+        if thread in seen or turn in ledger or thread in goals:
+            continue
+        seen.add(thread)
+        row = _query(state, _TOP_LEVEL, (thread,))
+        if not row:
+            continue
+        if row[0][0]:
+            left["archived"].append(thread)
+        elif now - at > RESUME_WINDOW_S:
+            left["stopped over 6 h ago"].append(thread)
+        else:
+            plan.append({"id": thread, "turn": turn, "title": row[0][1], "reason": reason})
+    left[f"over the {RESUME_MAX}-thread cap"] = [p["id"] for p in plan[RESUME_MAX:]]
+    return plan[:RESUME_MAX], {why: ids for why, ids in left.items() if ids}
 
 
 def _bundled_cli(bundle: str) -> str | None:
@@ -460,47 +537,83 @@ def _queued(home: Path, thread: str) -> bool:
         return False
 
 
-def resume_stopped(switcher: CodexAccountSwitcher, bundle: str) -> list[str]:
-    """Continue each limit-stopped thread inside the desktop app; return thread ids.
+def _wait(done, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while not done() and time.monotonic() < deadline:
+        time.sleep(_POLL_S)
 
-    ``continue`` goes into the app's own message queue and the thread is opened
-    with a background deep link, so the app sends it and the turn stays visible
-    and controllable there (a separate ``codex exec`` would lock the thread).
-    """
-    ledger_path = switcher.provider_dir / RESUME_LEDGER
+
+def _open_link(url: str) -> None:
     try:
-        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        ledger = {}
-    now = time.time()
-    ledger = {turn: at for turn, at in (ledger.items() if isinstance(ledger, dict) else ())
-              if isinstance(at, (int, float)) and now - at < _LEDGER_KEEP_S}
+        spawn.run(["open", "-g", url], capture_output=True, timeout=LAUNCH_TIMEOUT_S, check=True)
+    except (OSError, subprocess.SubprocessError):
+        _logger.warning("could not open %s", url)
+
+
+def resume_threads(switcher: CodexAccountSwitcher, bundle: str,
+                   inflight: Iterable[tuple[str, str]] = ()) -> list[dict[str, Any]]:
+    """Continue limit-stopped threads and the ``inflight`` turns a quit interrupted.
+
+    ``continue`` goes into the app's own message queue (``codex queue``) and a
+    background ``codex://threads/wake/<id>`` link has the app send it, so the
+    turn runs, with the thread's own model, visibly and controllably in the
+    desktop (a separate ``codex exec`` would lock the thread). Returns one entry
+    per thread: id, turn, title, reason (limit|interrupted) and status
+    (delivered: a new turn started | pending: queued, not started yet | failed:
+    not queued, so the next restart tries again).
+    """
     home = switcher.codex_home
-    todo = [t for t in stopped_threads(home, now) if t[1] not in ledger]
-    cli = _bundled_cli(bundle)
-    _logger.info("Codex resume: %d limit-stopped thread(s) to continue", len(todo))
-    if not todo or cli is None:
+    ledger_path = switcher.provider_dir / RESUME_LEDGER
+    now = time.time()
+    ledger = _read_ledger(ledger_path, now)
+    plan, left = _resume_plan(home, ledger, inflight, now)
+    if left:
+        _logger.warning("Codex resume leaves threads alone: %s", "; ".join(
+            f"{len(ids)} {why} ({', '.join(ids)})" for why, ids in left.items()))
+    if not plan:
         return []
+    history = _latest_db(home, "thread_history")
+    moved_on = lambda p: _turn(history, p["id"], p["turn"])[1]  # noqa: E731
+    # Only a turn the quit really cut off (a clean quit marks it interrupted).
+    plan = [p for p in plan
+            if p["reason"] == "limit" or _turn(history, p["id"], p["turn"]) == ("interrupted", False)]
+    cut = [p for p in plan if p["reason"] == "interrupted"]
+    if cut:
+        _wait(lambda: all(map(moved_on, cut)), RESUME_GRACE_S)
+        plan = [p for p in plan if not moved_on(p)]
+    cli = _bundled_cli(bundle)
     env = {**os.environ, "CODEX_HOME": str(home)}
-    sent = []
-    for thread, turn in todo[:RESUME_MAX]:
-        ledger[turn] = now
-        atomic_write_json(ledger_path, ledger)  # Recorded before sending: at most once.
+    for p in plan:
+        p["status"] = "failed"
         try:
-            spawn.run([cli, "queue", "--thread", thread, "--message", RESUME_PROMPT],
-                           env=env, stdin=subprocess.DEVNULL, capture_output=True,
-                           timeout=LAUNCH_TIMEOUT_S, check=True)
-            spawn.run(["open", "-g", f"codex://threads/{thread}"],
-                           capture_output=True, timeout=LAUNCH_TIMEOUT_S, check=True)
+            if cli is None:
+                raise FileNotFoundError("codex")
+            spawn.run([cli, "queue", "--thread", p["id"], "--message", RESUME_PROMPT],
+                      env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                      timeout=LAUNCH_TIMEOUT_S, check=True)
         except (OSError, subprocess.SubprocessError):
-            _logger.warning("could not queue a continue for a limit-stopped Codex thread")
             continue
-        sent.append(thread)
-        # Let the app take this one before the next deep link moves it on.
-        deadline = time.monotonic() + RESUME_TAKE_S
-        while _queued(home, thread) and time.monotonic() < deadline:
-            time.sleep(_POLL_S)
-    return sent
+        p["status"] = "pending"
+        ledger[p["turn"]] = now
+        atomic_write_json(ledger_path, ledger)  # Only once queued: a failure is retried.
+    queued = [p for p in plan if p["status"] == "pending"]
+    for p in queued:  # Wakes are kept in a set in the app, so all go at once.
+        _open_link(f"codex://threads/wake/{p['id']}")
+    _wait(lambda: all(map(moved_on, queued)), RESUME_WAKE_S)
+    # ponytail: up to RESUME_TAKE_S per thread when the app takes nothing; bound
+    # the whole loop if that ever shows up.
+    for p in queued:
+        if not moved_on(p):
+            # The thread link (proven live) has one pending slot in the app, so
+            # one at a time, each given time to leave the queue.
+            _open_link(f"codex://threads/{p['id']}")
+            _wait(lambda: not _queued(home, p["id"]), RESUME_TAKE_S)  # noqa: B023
+        if moved_on(p):
+            p["status"] = "delivered"
+    for p in plan:
+        _logger.info("Codex resume: %s %s thread %s %r", p["status"], p["reason"], p["id"],
+                     p["title"])
+    return plan
 
 
 # ---- handoff marker ---------------------------------------------------------
@@ -547,7 +660,16 @@ def recover(switcher: CodexAccountSwitcher) -> str | None:
             or _bundle_info(bundle)[0] != BUNDLE_ID
             or scan_desktop(switcher.codex_home).apps):
         return None
-    launch_app(bundle, switcher.codex_home)
+    relaunched = launch_app(bundle, switcher.codex_home)
+    if relaunched is not None and switcher.resume_after_restart:
+        inflight = [tuple(pair) for pair in marker.get("inflight") or ()
+                    if isinstance(pair, list) and len(pair) == 2
+                    and all(isinstance(part, str) for part in pair)]
+        try:
+            resume_threads(switcher, bundle, inflight)
+        except (OSError, sqlite3.Error):
+            _logger.warning("resuming Codex threads after an interrupted switch failed",
+                            exc_info=True)
     return f"Reopened Codex desktop after an interrupted switch ({bundle})"
 
 
@@ -581,6 +703,16 @@ def status(switcher: CodexAccountSwitcher) -> dict[str, Any]:
     scan = scan_desktop(switcher.codex_home)
     app = scan.app
     activity = desktop_activity(switcher.codex_home, app.started) if app else ("", "")
+    resumable = []
+    if app:
+        try:
+            home, now = switcher.codex_home, time.time()
+            resumable = [{key: p[key] for key in ("id", "title", "reason")}
+                         for p in _resume_plan(
+                             home, _read_ledger(switcher.provider_dir / RESUME_LEDGER, now),
+                             inflight_threads(home, app.started), now)[0]]
+        except sqlite3.Error:
+            pass
     return {
         "restartDesktop": switcher.restart_desktop,
         "running": bool(scan.apps),
@@ -591,6 +723,9 @@ def status(switcher: CodexAccountSwitcher) -> dict[str, Any]:
         "blocked": scan.problem() if scan.apps or scan.issues else None,
         "otherCodexPids": scan.others,
         "pendingHandoff": pending_handoff(switcher),
+        "resumeAfterRestart": switcher.resume_after_restart,
+        # What a handoff now would continue: turns it would cut off, limit stops.
+        "resumable": resumable,
     }
 
 
@@ -658,12 +793,19 @@ def switch_with_desktop(
         # Everything _switch_auth could refuse, checked before costing a restart.
         switcher._switch_preflight(identifier)
 
-        _logger.info("Codex desktop handoff to Account %s: quitting %s (%s)",
-                     number, app.bundle, detail or state)
+        # Recorded before the quit and kept in the marker, so the turns it cuts
+        # off are continued after the restart, or by recover() after a crash.
+        try:
+            inflight = inflight_threads(switcher.codex_home, app.started)
+        except sqlite3.Error:
+            inflight = []
+        handoff = {"bundle": app.bundle, "to": int(number), "inflight": inflight}
+        _logger.info("Codex desktop handoff to Account %s: quitting %s (%s; %d top-level "
+                     "turn(s) running)", number, app.bundle, detail or state, len(inflight))
         failure = quit_app(app)
         if failure is None:
             try:
-                _write_marker(switcher, phase="closed", bundle=app.bundle, to=int(number))
+                _write_marker(switcher, phase="closed", **handoff)
             except OSError as exc:
                 failure = f"could not record the handoff ({exc.__class__.__name__})"
         if failure is None:
@@ -677,14 +819,14 @@ def switch_with_desktop(
             raise SwitchError(f"Codex desktop handoff stopped: {failure}; account unchanged")
 
         try:
-            _write_marker(switcher, phase="switching", bundle=app.bundle, to=int(number))
+            _write_marker(switcher, phase="switching", **handoff)
             result = switcher._switch_auth(identifier, json_output=True)
         except Exception:
             launch_app(app.bundle, switcher.codex_home)  # Back on the unchanged login.
             _clear_marker(switcher)
             raise
         try:
-            _write_marker(switcher, phase="launching", bundle=app.bundle, to=int(number))
+            _write_marker(switcher, phase="launching", **handoff)
         except OSError:
             pass  # The switch is done; a missing marker only skips crash recovery.
         relaunched = launch_app(app.bundle, switcher.codex_home)
@@ -713,15 +855,20 @@ def switch_with_desktop(
                         "old login until restarted.")
             _logger.warning("Codex switch went ahead past Codex CLI sessions sharing "
                             "CODEX_HOME (PID %s)", ", ".join(map(str, shared)))
-        resumed: list[str] = []
+        report: list[dict[str, Any]] = []
         if state == "restarted" and switcher.resume_after_restart:
             try:
-                resumed = resume_stopped(switcher, app.bundle)
+                report = resume_threads(switcher, app.bundle, inflight)
             except (OSError, sqlite3.Error):
                 _logger.warning("resuming stopped Codex threads failed", exc_info=True)
-            if resumed:
-                message += (f" Continuing {len(resumed)} thread(s) the usage limit stopped "
-                            "in Codex desktop.")
+        resumed = [p["id"] for p in report if p["status"] != "failed"]
+        if resumed:
+            message += f" Continuing {len(resumed)} stopped thread(s) in Codex desktop."
+        if len(report) > len(resumed):
+            message += (f" Could not queue a continue for {len(report) - len(resumed)} "
+                        "thread(s); the next restart tries again.")
+        if report:
+            result["resumed"] = report
         result["desktop"] = {"state": state, "message": message, "bundle": app.bundle,
                              **({"recovered": recovered} if recovered else {}),
                              **({"otherCodexPids": shared} if shared else {}),

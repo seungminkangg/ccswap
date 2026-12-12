@@ -41,6 +41,7 @@ class FakeMac:
         self.quit_mode = "ok"  # ok | refuse | denied | hang | reopen
         self.launch_ok = True
         self.run_override = None
+        self.on_run = None  # Sees every argv first: the app's side effects, or a raise.
         self._next = 1000
 
     def start_app(self, bundle: str = BUNDLE, started: float = NOW - 3600) -> int:
@@ -76,6 +77,8 @@ class FakeMac:
 
     def run(self, argv, **_kw):
         self.calls.append(list(argv))
+        if self.on_run:
+            self.on_run(argv)
         if argv[0] == "osascript":
             if self.quit_mode == "refuse":
                 return subprocess.CompletedProcess(argv, 1, "", "execution error (-128)")
@@ -125,10 +128,11 @@ def mac(monkeypatch):
 def _history(home, *turns, written_ago: float = 3600) -> None:
     db = home / "thread_history_1.sqlite"
     con = sqlite3.connect(db)
-    con.execute("CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, status TEXT,"
-                " started_at INTEGER, completed_at INTEGER)")
-    con.executemany("INSERT INTO thread_turns VALUES ('t', ?, ?, ?, NULL)",
-                    [(str(i), status, int(started)) for i, (status, started) in enumerate(turns)])
+    con.execute("CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, rollout_ordinal"
+                " INTEGER, status TEXT, started_at INTEGER, completed_at INTEGER)")
+    con.executemany("INSERT INTO thread_turns VALUES ('t', ?, ?, ?, ?, NULL)",
+                    [(str(i), i, status, int(started))
+                     for i, (status, started) in enumerate(turns)])
     con.commit()
     con.close()
     stamp = time.time() - written_ago
@@ -780,21 +784,27 @@ LIMIT = json.dumps({"message": "You've hit your usage limit.",
 
 
 def _threads(home, *rows, written_ago: float = 3600) -> None:
-    """Newer thread history + state DBs: (thread, ordinal, status, error, done_ago, extra)."""
+    """Newer thread history + state DBs: (thread, ordinal, status, error, ago, extra).
+
+    ``ago`` is when the turn ended, or for an ``inProgress`` turn when it started.
+    """
     history = sqlite3.connect(home / "thread_history_2.sqlite")
     history.execute("CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, rollout_ordinal"
                     " INTEGER, status TEXT, error_json TEXT, started_at INTEGER,"
                     " completed_at INTEGER)")
     state = sqlite3.connect(home / "state_5.sqlite")
     state.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, archived INTEGER,"
-                  " thread_source TEXT, source TEXT, model TEXT, reasoning_effort TEXT)")
-    for thread, ordinal, status, error, done_ago, extra in rows:
-        done = int(time.time() - done_ago)
+                  " thread_source TEXT, source TEXT, model TEXT, reasoning_effort TEXT,"
+                  " title TEXT, name TEXT)")
+    for thread, ordinal, status, error, ago, extra in rows:
+        at = int(time.time() - ago)
+        started, done = (at, None) if status == "inProgress" else (at - 5, at)
         history.execute("INSERT INTO thread_turns VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (thread, f"{thread}-{ordinal}", ordinal, status, error, done - 5, done))
-        state.execute("INSERT OR IGNORE INTO threads VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (thread, f"{thread}-{ordinal}", ordinal, status, error, started, done))
+        state.execute("INSERT OR IGNORE INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                       (thread, str(home), extra.get("archived", 0), extra.get("thread_source"),
-                       extra.get("source", "vscode"), "gpt-test", "high"))
+                       extra.get("source", "vscode"), "gpt-test", "high", f"Title {thread}",
+                       extra.get("name")))
     for con in (history, state):
         con.commit()
         con.close()
@@ -802,12 +812,40 @@ def _threads(home, *rows, written_ago: float = 3600) -> None:
     os.utime(home / "thread_history_2.sqlite", (stamp, stamp))
 
 
+def _turns(home, sql: str, *args) -> None:
+    con = sqlite3.connect(home / "thread_history_2.sqlite")
+    con.execute(sql, args)
+    con.commit()
+    con.close()
+
+
+def _start_turn(home, thread: str) -> None:
+    """The app starts the next turn of ``thread``."""
+    _turns(home, "INSERT INTO thread_turns SELECT thread_id, thread_id || '-' ||"
+                 " (MAX(rollout_ordinal) + 1), MAX(rollout_ordinal) + 1, 'inProgress', NULL,"
+                 " ?, NULL FROM thread_turns WHERE thread_id = ?", int(time.time()), thread)
+
+
+def _goals(home, *rows) -> None:
+    con = sqlite3.connect(home / "goals_1.sqlite")
+    con.execute("CREATE TABLE thread_goals (thread_id TEXT PRIMARY KEY, status TEXT)")
+    con.executemany("INSERT INTO thread_goals VALUES (?, ?)", rows)
+    con.commit()
+    con.close()
+
+
 @pytest.fixture
 def sent(mac, monkeypatch):
-    """Resume commands the fake Mac received: (codex queue argv, deep link argv) pairs."""
+    """Resume commands the fake Mac received: codex queue and deep link argvs."""
     monkeypatch.setattr(codex_desktop, "_bundled_cli", lambda bundle: "/fake/codex")
+    for name in ("RESUME_GRACE_S", "RESUME_WAKE_S", "RESUME_TAKE_S"):
+        monkeypatch.setattr(codex_desktop, name, 0.05)
     calls = mac.calls
     return lambda: [c for c in calls if c[0] == "/fake/codex" or c[:2] == ["open", "-g"]]
+
+
+def _queue(thread: str) -> list[str]:
+    return ["/fake/codex", "queue", "--thread", thread, "--message", "continue"]
 
 
 def test_restart_resumes_limit_stopped_threads_once(accounts, mac, sent):
@@ -822,6 +860,7 @@ def test_restart_resumes_limit_stopped_threads_once(accounts, mac, sent):
              ("other-error", 0, "failed", json.dumps({"codexErrorInfo": "other"}), 600, {}),
              ("archived", 0, "failed", LIMIT, 600, {"archived": 1}),
              ("created", 0, "failed", LIMIT, 600, {"thread_source": "agent_created_thread"}),
+             ("cli", 0, "failed", LIMIT, 600, {"source": "cli"}),  # The TUI owns it.
              ("subagent", 0, "failed", LIMIT, 600,
               {"source": '{"subagent":{"thread_spawn":{"depth":1}}}'}))
     mac.start_app()
@@ -830,13 +869,16 @@ def test_restart_resumes_limit_stopped_threads_once(accounts, mac, sent):
 
     assert result["desktop"]["state"] == "restarted"
     assert result["desktop"]["resumed"] == ["stopped"]
-    assert "Continuing 1 thread" in result["desktop"]["message"]
-    # Queued in the app's own queue, then opened there; no separate `codex exec`.
-    assert sent() == [["/fake/codex", "queue", "--thread", "stopped", "--message", "continue"],
+    assert result["resumed"] == [{"id": "stopped", "turn": "stopped-1", "title": "Title stopped",
+                                  "reason": "limit", "status": "pending"}]
+    assert "Continuing 1 stopped thread" in result["desktop"]["message"]
+    # Queued in the app's own queue, then woken there; no separate `codex exec`.
+    # No new turn showed up, so the proven thread link followed the wake.
+    assert sent() == [_queue("stopped"), ["open", "-g", "codex://threads/wake/stopped"],
                       ["open", "-g", "codex://threads/stopped"]]
 
     switcher.switch_to("2", json_output=True)  # Same stopped turn: never sent twice.
-    assert len(sent()) == 2
+    assert len(sent()) == 3
 
 
 def test_resume_waits_for_the_app_to_take_each_thread(accounts, mac, sent, monkeypatch):
@@ -854,6 +896,134 @@ def test_resume_waits_for_the_app_to_take_each_thread(accounts, mac, sent, monke
     result = switcher.switch_to("1", json_output=True)
 
     assert result["desktop"]["resumed"] == ["b", "a"]  # Newest stop first; b's wait timed out.
+    links = [c[2] for c in sent() if c[0] == "open"]
+    assert links[2:] == ["codex://threads/b", "codex://threads/a"]  # One at a time.
+
+
+def test_urgent_handoff_continues_the_turns_it_interrupted(accounts, mac, sent, monkeypatch,
+                                                           caplog):
+    # 2026-12-10 21:28: the at-limit handoff quit the app with 14 turns running,
+    # none of them stopped by the limit, and continued none of them.
+    switcher, home = accounts
+    set_setting(switcher.backup_dir, "codex.resumeAfterRestart", "true")
+    _threads(home,
+             ("user", 0, "inProgress", None, 120, {}),
+             ("self", 0, "inProgress", None, 110, {}),  # The app continues it itself.
+             ("goal", 0, "inProgress", None, 100, {}),  # Active goal: the app goes on.
+             ("moved", 0, "inProgress", None, 900, {}),  # Superseded: a dead row.
+             ("moved", 1, "completed", None, 300, {}),
+             ("before", 0, "inProgress", None, 7200, {}),  # Before this app launch.
+             ("shelved", 0, "inProgress", None, 90, {"archived": 1}),
+             ("cli", 0, "inProgress", None, 80, {"source": "cli"}),
+             ("created", 0, "inProgress", None, 70, {"thread_source": "agent_created_thread"}),
+             ("subagent", 0, "inProgress", None, 60,
+              {"source": '{"subagent":{"thread_spawn":{"depth":1}}}'}))
+    _goals(home, ("goal", "active"))
+    mac.start_app()
+    markers = []
+    real = codex_desktop._write_marker
+    monkeypatch.setattr(codex_desktop, "_write_marker",
+                        lambda sw, **fields: (markers.append(fields), real(sw, **fields)))
+
+    def app(argv):
+        if argv[0] == "osascript":  # A clean quit marks running turns interrupted.
+            _turns(home, "UPDATE thread_turns SET status = 'interrupted'"
+                         " WHERE status = 'inProgress' AND thread_id != 'cli'")
+        elif argv == ["open", BUNDLE]:
+            _start_turn(home, "self")
+        elif argv[:2] == ["open", "-g"] and "/wake/" in argv[2]:
+            _start_turn(home, argv[2].rpartition("/")[2])
+
+    mac.on_run = app
+    caplog.set_level(logging.INFO, logger="ccswap")
+
+    result = switcher.switch_to("1", json_output=True, urgent=True)
+
+    assert result["desktop"]["state"] == "restarted"
+    assert [list(pair) for pair in markers[0]["inflight"]] == [
+        ["shelved", "shelved-0"], ["goal", "goal-0"], ["self", "self-0"], ["user", "user-0"]]
+    assert result["resumed"] == [{"id": "user", "turn": "user-0", "title": "Title user",
+                                  "reason": "interrupted", "status": "delivered"}]
+    assert sent() == [_queue("user"), ["open", "-g", "codex://threads/wake/user"]]
+    assert "1 archived (shelved)" in caplog.text
+    assert "Codex resume: delivered interrupted thread user" in caplog.text
+
+
+def test_unanswered_wake_falls_back_and_a_failed_queue_is_retried(accounts, mac, sent):
+    switcher, home = accounts
+    set_setting(switcher.backup_dir, "codex.resumeAfterRestart", "true")
+    _threads(home, ("a", 0, "failed", LIMIT, 600, {}), ("b", 0, "failed", LIMIT, 500, {}),
+             ("c", 0, "failed", LIMIT, 400, {}))
+    mac.start_app()
+
+    def app(argv):
+        if argv == _queue("c"):
+            raise subprocess.CalledProcessError(1, argv)
+        if argv == ["open", "-g", "codex://threads/b"]:
+            _start_turn(home, "b")
+
+    mac.on_run = app
+
+    result = switcher.switch_to("1", json_output=True)
+
+    assert [(p["id"], p["status"]) for p in result["resumed"]] == [
+        ("c", "failed"), ("b", "delivered"), ("a", "pending")]
+    assert result["desktop"]["resumed"] == ["b", "a"]
+    assert "Could not queue a continue for 1 thread" in result["desktop"]["message"]
+    assert [c[2] for c in sent() if c[0] == "open"] == [
+        "codex://threads/wake/b", "codex://threads/wake/a",
+        "codex://threads/b", "codex://threads/a"]
+    ledger = json.loads((switcher.provider_dir / codex_desktop.RESUME_LEDGER).read_text())
+    assert set(ledger) == {"a-0", "b-0"}  # Only what the queue took.
+
+    mac.on_run = None
+    codex_desktop.resume_threads(switcher, BUNDLE)
+    assert [c[3] for c in sent() if c[0] == "/fake/codex"] == ["c", "b", "a", "c"]
+
+
+def test_resume_cap_age_window_and_archived_threads_are_logged(accounts, mac, sent, monkeypatch,
+                                                               caplog):
+    switcher, home = accounts
+    monkeypatch.setattr(codex_desktop, "RESUME_MAX", 1)
+    _threads(home, ("first", 0, "failed", LIMIT, 300, {}), ("second", 0, "failed", LIMIT, 400, {}),
+             ("stale", 0, "failed", LIMIT, 7 * 3600, {}),
+             ("shelved", 0, "failed", LIMIT, 500, {"archived": 1}),
+             ("ancient", 0, "failed", LIMIT, 8 * 86400, {}))  # Past the ledger week: silent.
+    caplog.set_level(logging.WARNING, logger="ccswap")
+
+    report = codex_desktop.resume_threads(switcher, BUNDLE)
+
+    assert [p["id"] for p in report] == ["first"]
+    (warning,) = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert "(second)" in warning and "(stale)" in warning and "(shelved)" in warning
+    assert "ancient" not in warning
+
+
+def test_recovery_continues_the_turns_an_interrupted_handoff_captured(accounts, mac, sent):
+    switcher, home = accounts
+    set_setting(switcher.backup_dir, "codex.resumeAfterRestart", "true")
+    _threads(home, ("user", 0, "interrupted", None, 30, {}))
+    codex_desktop._write_marker(switcher, phase="switching", bundle=BUNDLE, to=1,
+                                inflight=[["user", "user-0"], "junk"])
+
+    assert "Reopened" in codex_desktop.recover_pending(switcher)
+    assert sent()[0] == _queue("user")
+
+
+def test_desktop_status_lists_the_threads_a_handoff_would_continue(accounts, mac):
+    switcher, home = accounts
+    _threads(home, ("running", 0, "inProgress", None, 60, {}),
+             ("stopped", 0, "failed", LIMIT, 600, {"name": "Renamed"}),
+             ("subagent", 0, "inProgress", None, 60, {"source": '{"subagent":{}}'}))
+    mac.start_app()
+
+    report = codex_desktop.status(switcher)
+
+    assert report["resumable"] == [
+        {"id": "stopped", "title": "Renamed", "reason": "limit"},
+        {"id": "running", "title": "Title running", "reason": "interrupted"},
+    ]
+    assert mac.calls == []
 
 
 def test_resume_is_off_by_default(accounts, mac, sent):
