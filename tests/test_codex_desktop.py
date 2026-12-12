@@ -1074,3 +1074,27 @@ def test_polled_process_scan_takes_the_no_fork_spawn_path(monkeypatch):
     (argv, kw), = calls
     assert os.path.isabs(argv[0]) and argv[1:3] == ["-axww", "-o"]
     assert kw["close_fds"] is False
+
+
+# ---- what the owner sees: holds, --now, the menu bar --------------------------
+
+
+def test_engine_hold_and_switch_lines_reach_the_ccswap_logger(accounts, mac, monkeypatch, caplog):
+    # codex_autoswitch logged to "claude-swap", which has no handler since the
+    # rename, so no hold or auto-switch line reached the log from Dec 4 on.
+    switcher, home = accounts
+    (home / "thread_history_1.sqlite").unlink()
+    _history(home, ("inProgress", NOW - 10))
+    mac.start_app()
+    _over_limit(monkeypatch, switcher)
+    caplog.set_level(logging.INFO, logger="ccswap")
+    engine = _engine(switcher, [])
+
+    assert engine.tick() is TickOutcome.NO_ACTION
+    (home / "thread_history_1.sqlite").unlink()
+    _history(home, ("completed", NOW - 600))
+    assert engine.tick() is TickOutcome.SWITCHED
+
+    lines = [r.getMessage() for r in caplog.records if r.name == "ccswap"]
+    assert any("Codex switch to 1 held" in line for line in lines)
+    assert any("Codex auto-switched 2 -> 1" in line for line in lines)

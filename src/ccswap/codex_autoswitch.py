@@ -39,7 +39,7 @@ from ccswap.notify import EventNotifier
 from ccswap.poll_policy import parse_reset_ts
 from ccswap.settings import AutoSwitchSettings, atomic_write_json, gate_thresholds
 
-_logger = logging.getLogger("claude-swap")
+_logger = logging.getLogger("ccswap")
 
 STATE_FILENAME = "codex_autoswitch_state.json"
 STATE_SCHEMA_VERSION = 1
