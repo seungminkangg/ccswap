@@ -548,10 +548,11 @@ class CodexAutoSwitchEngine:
                     atomic_write_json(self.state_path, state)
                 raise
             if not result.get("switched"):
-                hold = f"{result.get('reason', 'already-active')}: {result.get('message', '')}"
-                if hold != self._last_hold:  # once per waiting stretch
+                hold = result.get("reason", "already-active")
+                if hold != self._last_hold:  # once per waiting stretch (the message has live counts)
                     self._last_hold = hold
-                    _logger.info("Codex switch to %s held (%s)", target, hold)
+                    _logger.info("Codex switch to %s held (%s: %s)", target, hold,
+                                 result.get("message", ""))
                 # desktop-busy waits without starting the cooldown.
                 self._emit(NoSwitchEvent(
                     reason=result.get("reason", "already-active"),

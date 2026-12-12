@@ -1282,6 +1282,23 @@ def test_engine_hold_and_switch_lines_reach_the_ccswap_logger(accounts, mac, mon
     assert any("Codex auto-switched 2 -> 1" in line for line in lines)
 
 
+def test_hold_is_logged_once_while_its_live_counts_change(accounts, mac, monkeypatch, caplog):
+    switcher, home = accounts
+    (home / "thread_history_1.sqlite").unlink()
+    _history(home, ("inProgress", NOW - 10))
+    mac.start_app()
+    _over_limit(monkeypatch, switcher)
+    caplog.set_level(logging.INFO, logger="ccswap")
+    engine = _engine(switcher, [])
+
+    assert engine.tick() is TickOutcome.NO_ACTION
+    (home / "thread_history_1.sqlite").unlink()
+    _history(home, ("inProgress", NOW - 10), ("inProgress", NOW - 5))  # Another turn started.
+    assert engine.tick() is TickOutcome.NO_ACTION
+
+    assert sum("held" in r.getMessage() for r in caplog.records) == 1
+
+
 def test_busy_hold_says_what_switching_now_would_cost(accounts, mac):
     switcher, home = accounts
     _threads(home, ("running", 0, "inProgress", None, 60, {}),
