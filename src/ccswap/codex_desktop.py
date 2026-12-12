@@ -698,21 +698,36 @@ def _stay(switcher: CodexAccountSwitcher, reason: str, message: str,
             "message": message, "desktop": {"state": reason, "message": message}}
 
 
+def _plan_now(switcher: CodexAccountSwitcher, app: DesktopApp) -> tuple[int, list[dict]]:
+    """(top-level turns a handoff now cuts off, threads it continues afterwards)."""
+    home, now = switcher.codex_home, time.time()
+    try:
+        inflight = inflight_threads(home, app.started)
+        return len(inflight), _resume_plan(
+            home, _read_ledger(switcher.provider_dir / RESUME_LEDGER, now), inflight, now)[0]
+    except sqlite3.Error:
+        return 0, []
+
+
+def _busy(switcher: CodexAccountSwitcher, number: str, app: DesktopApp, why: str,
+          json_output: bool) -> dict[str, Any]:
+    """desktop-busy, saying what ``codex switch N --now`` would do instead of waiting."""
+    cut, plan = _plan_now(switcher, app)
+    then = (f"continues {len(plan)} stopped thread(s) afterwards"
+            if switcher.resume_after_restart else
+            "continues none of them (codex.resumeAfterRestart is off)")
+    return _stay(switcher, "desktop-busy",
+                 f"Waiting for {why}; account unchanged. 'ccswap codex switch {number} --now' "
+                 f"switches now: it interrupts {cut} running thread(s) and {then}.", json_output)
+
+
 def status(switcher: CodexAccountSwitcher) -> dict[str, Any]:
     """Read-only report for ``ccswap codex desktop`` and the menu bar."""
     scan = scan_desktop(switcher.codex_home)
     app = scan.app
     activity = desktop_activity(switcher.codex_home, app.started) if app else ("", "")
-    resumable = []
-    if app:
-        try:
-            home, now = switcher.codex_home, time.time()
-            resumable = [{key: p[key] for key in ("id", "title", "reason")}
-                         for p in _resume_plan(
-                             home, _read_ledger(switcher.provider_dir / RESUME_LEDGER, now),
-                             inflight_threads(home, app.started), now)[0]]
-        except sqlite3.Error:
-            pass
+    resumable = [{key: p[key] for key in ("id", "title", "reason")}
+                 for p in _plan_now(switcher, app)[1]] if app else []
     return {
         "restartDesktop": switcher.restart_desktop,
         "running": bool(scan.apps),
@@ -779,16 +794,14 @@ def switch_with_desktop(
         shared = list(scan.others) if urgent and len(scan.apps) == 1 else []
         if len(scan.apps) == 1 and scan.others and not shared:
             # A CLI run (or a thread we resumed) is transient: wait, not an error.
-            return _stay(switcher, "desktop-busy",
-                         f"Waiting for {scan.problem()}; account unchanged.", json_output)
+            return _busy(switcher, number, scan.app, scan.problem(), json_output)
         problem = scan.problem(shared)
         if problem:
             raise SwitchError(f"Codex desktop handoff refused: {problem}; account unchanged")
         app = scan.app
         state, detail = desktop_activity(switcher.codex_home, app.started)
         if state != "idle" and not urgent:
-            return _stay(switcher, "desktop-busy",
-                         f"Waiting for Codex desktop to go idle ({detail}); account unchanged.",
+            return _busy(switcher, number, app, f"Codex desktop to go idle ({detail})",
                          json_output)
         # Everything _switch_auth could refuse, checked before costing a restart.
         switcher._switch_preflight(identifier)
@@ -850,11 +863,6 @@ def switch_with_desktop(
         else:
             message = f"Codex desktop restarted on Account {number}."
             state = "restarted"
-        if shared:
-            message += (f" Codex CLI sessions (PID {', '.join(map(str, shared))}) keep the "
-                        "old login until restarted.")
-            _logger.warning("Codex switch went ahead past Codex CLI sessions sharing "
-                            "CODEX_HOME (PID %s)", ", ".join(map(str, shared)))
         report: list[dict[str, Any]] = []
         if state == "restarted" and switcher.resume_after_restart:
             try:
@@ -863,10 +871,17 @@ def switch_with_desktop(
                 _logger.warning("resuming stopped Codex threads failed", exc_info=True)
         resumed = [p["id"] for p in report if p["status"] != "failed"]
         if resumed:
-            message += f" Continuing {len(resumed)} stopped thread(s) in Codex desktop."
+            pending = sum(p["status"] == "pending" for p in report)
+            message += (f" Continuing {len(resumed)} stopped thread(s) in Codex desktop"
+                        + (f", {pending} not confirmed." if pending else "."))
         if len(report) > len(resumed):
             message += (f" Could not queue a continue for {len(report) - len(resumed)} "
                         "thread(s); the next restart tries again.")
+        if shared:
+            message += (f" Codex CLI sessions (PID {', '.join(map(str, shared))}) keep the "
+                        "old login until restarted.")
+            _logger.warning("Codex switch went ahead past Codex CLI sessions sharing "
+                            "CODEX_HOME (PID %s)", ", ".join(map(str, shared)))
         if report:
             result["resumed"] = report
         result["desktop"] = {"state": state, "message": message, "bundle": app.bundle,
@@ -876,6 +891,8 @@ def switch_with_desktop(
         if not json_output:
             print(f"Switched to Codex Account {number}: {result['to']['email']}")
             print(message)
+            for p in report:
+                print(f"  {p['status']}: {p['title']} ({p['reason']}, {p['id']})")
         return result
     finally:
         lock.release()

@@ -1420,6 +1420,11 @@ def _codex_command(argv: list[str]) -> None:
         ),
     )
     switch.add_argument(
+        "--now", action="store_true",
+        help=("Do not wait for a busy Codex desktop: quit it, switch, reopen it and continue "
+              "the threads it stopped (codex.resumeAfterRestart), as auto-switch does at the limit"),
+    )
+    switch.add_argument(
         "--strategy",
         choices=["best", "next-available", "consume-first"],
         help=(
@@ -1467,6 +1472,10 @@ def _codex_command(argv: list[str]) -> None:
     codex_args = argv[boundary + 1:]
     if args.action == "switch" and args.account and args.strategy:
         parser.error("--strategy can only be used with bare 'switch'")
+    if args.action == "switch" and args.now:
+        if not args.account or args.restart_desktop is False:
+            parser.error("--now needs NUM|EMAIL and cannot be used with --no-restart-desktop")
+        args.restart_desktop = True  # --now is the desktop handoff
     if args.action == "standby" and args.unset and args.account is None:
         parser.error("NUM|EMAIL is required with --unset")
 
@@ -1560,7 +1569,8 @@ def _codex_command(argv: list[str]) -> None:
             sys.exit(engine.run_loop())
         else:
             if args.account:
-                result = switcher.switch_to(args.account, json_output=args.json)
+                result = switcher.switch_to(args.account, json_output=args.json,
+                                            **({"urgent": True} if args.now else {}))
             else:
                 result = switcher.switch(strategy=args.strategy, json_output=args.json)
             if args.json:
@@ -1598,6 +1608,8 @@ def _codex_desktop_status(switcher: CodexAccountSwitcher, as_json: bool) -> None
         warning(f"Handoff blocked: {report['blocked']}")
     if report["pendingHandoff"]:
         warning(f"Interrupted handoff pending: {report['pendingHandoff'].get('phase')}")
+    for entry in report["resumable"] if report["resumeAfterRestart"] else ():
+        print(f"  continue: {entry['title']} ({entry['reason']}, {entry['id']})")
 
 
 def _list_dispatch(claude_switcher: "ClaudeAccountSwitcher", args) -> dict | None:

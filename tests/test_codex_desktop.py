@@ -1098,3 +1098,78 @@ def test_engine_hold_and_switch_lines_reach_the_ccswap_logger(accounts, mac, mon
     lines = [r.getMessage() for r in caplog.records if r.name == "ccswap"]
     assert any("Codex switch to 1 held" in line for line in lines)
     assert any("Codex auto-switched 2 -> 1" in line for line in lines)
+
+
+def test_busy_hold_says_what_switching_now_would_cost(accounts, mac):
+    switcher, home = accounts
+    _threads(home, ("running", 0, "inProgress", None, 60, {}),
+             ("stopped", 0, "failed", LIMIT, 600, {}))
+    mac.start_app()
+
+    message = switcher.switch_to("1", json_output=True)["message"]
+    assert "'ccswap codex switch 1 --now'" in message
+    assert "interrupts 1 running thread(s)" in message
+    assert "codex.resumeAfterRestart is off" in message
+
+    set_setting(switcher.backup_dir, "codex.resumeAfterRestart", "true")
+    assert "continues 2 stopped thread(s)" in switcher.switch_to("1", json_output=True)["message"]
+
+    mac.spawn_cli(None)  # Held by a Codex CLI instead: --now goes past that too.
+    message = switcher.switch_to("1", json_output=True)["message"]
+    assert "shares this CODEX_HOME" in message and "--now" in message
+    assert mac.calls == []
+
+
+def test_switch_prints_each_resumed_thread(accounts, mac, sent, capsys):
+    switcher, home = accounts
+    set_setting(switcher.backup_dir, "codex.resumeAfterRestart", "true")
+    _threads(home, ("stopped", 0, "failed", LIMIT, 600, {}))
+    mac.start_app()
+
+    switcher.switch_to("1")
+
+    out = capsys.readouterr().out
+    assert "Continuing 1 stopped thread(s) in Codex desktop, 1 not confirmed." in out
+    assert "  pending: Title stopped (limit, stopped)" in out
+
+
+def test_switch_now_runs_the_at_limit_handoff_by_hand(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from ccswap import cli
+
+    switcher = MagicMock(restart_desktop=False)
+    switcher.switch_to.return_value = {"switched": True}
+    monkeypatch.setattr(cli, "CodexAccountSwitcher", lambda **_kw: switcher)
+
+    cli._codex_command(["switch", "2", "--now", "--json"])
+
+    switcher.switch_to.assert_called_once_with("2", json_output=True, urgent=True)
+    assert switcher.restart_desktop is True
+
+
+@pytest.mark.parametrize("argv, needle", [
+    (["switch", "2", "--now", "--no-restart-desktop"], "--no-restart-desktop"),
+    (["switch", "--now"], "NUM|EMAIL"),
+])
+def test_switch_now_misuse_is_an_error(monkeypatch, capsys, argv, needle):
+    from ccswap import cli
+
+    monkeypatch.setattr(cli, "CodexAccountSwitcher", lambda **_kw: pytest.fail("no switcher"))
+    with pytest.raises(SystemExit) as raised:
+        cli._codex_command(argv)
+    assert raised.value.code == 2 and needle in capsys.readouterr().err
+
+
+def test_desktop_status_prints_what_a_handoff_would_continue(monkeypatch, capsys):
+    from ccswap import cli
+
+    monkeypatch.setattr(codex_desktop, "status", lambda _sw: {
+        "restartDesktop": True, "running": True, "bundle": BUNDLE, "pid": 1,
+        "activity": "busy", "detail": "1 Codex turn(s) in progress", "blocked": None,
+        "pendingHandoff": None, "resumeAfterRestart": True,
+        "resumable": [{"id": "t1", "title": "Fix it", "reason": "interrupted"}]})
+
+    cli._codex_desktop_status(object(), False)
+
+    assert "continue: Fix it (interrupted, t1)" in capsys.readouterr().out
