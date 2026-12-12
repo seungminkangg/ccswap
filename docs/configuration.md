@@ -17,7 +17,7 @@ ccswap config set ui.orgTag on              # [org] tag on every account; auto (
 ccswap config set credentials.backend file  # macOS headless/SSH: never use the Keychain
 ccswap config set updates.check off         # stop the daily PyPI check for a newer release
 ccswap config set codex.restartDesktop true # quit and reopen an idle Codex desktop on Codex switches (macOS)
-ccswap config set codex.resumeAfterRestart true # then continue threads the usage limit stopped
+ccswap config set codex.resumeAfterRestart true # then continue threads the usage limit or the restart stopped
 ccswap config set telemetry.enabled on      # opt in to anonymous usage stats (off by default; see privacy.md)
 ccswap config set run.shareHistory on       # make --share-history the default for ccswap run
 ccswap config set run.autoPick on           # bare ccswap run in an unmapped directory picks the least busy account

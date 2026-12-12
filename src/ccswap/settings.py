@@ -203,7 +203,8 @@ class CodexSettings:
     """Codex integration (``codex`` section). ``restart_desktop`` makes every
     Codex switch (manual, rotation, auto, menu bar) quit the running Codex
     desktop app while it is idle and reopen it on the selected login.
-    ``resume_after_restart`` then continues threads the usage limit stopped."""
+    ``resume_after_restart`` then continues threads the usage limit or the
+    restart stopped."""
 
     restart_desktop: bool = False
     resume_after_restart: bool = False

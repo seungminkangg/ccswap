@@ -4,7 +4,7 @@
 
 <h1 align="center">ccswap</h1>
 
-> **Fork note.** This is a fork of [errhythm/ccswap](https://github.com/errhythm/ccswap) that adds a Codex desktop restart around Codex switches (`codex.restartDesktop`, macOS), an opt-in continuation of threads the usage limit stopped (`codex.resumeAfterRestart`), and setup-token usage via Claude Code's `/usage`. Install it with `uv tool install --managed-python --with rumps git+https://github.com/seungminkangg/ccswap@main` (a managed Python so the menu bar icon draws); `ccswap upgrade` then follows this fork.
+> **Fork note.** This is a fork of [errhythm/ccswap](https://github.com/errhythm/ccswap) that adds a Codex desktop restart around Codex switches (`codex.restartDesktop`, macOS), an opt-in continuation of threads the usage limit or the restart stopped (`codex.resumeAfterRestart`), and setup-token usage via Claude Code's `/usage`. Install it with `uv tool install --managed-python "ccswap[menubar] @ git+https://github.com/seungminkangg/ccswap@main"` (a managed Python so the menu bar icon draws; `[menubar]` brings the popover's WebKit and ServiceManagement bindings); `ccswap upgrade` then follows this fork.
 
 <p align="center">Multi-account and usage manager for Claude Code, Codex and Antigravity.</p>
 
