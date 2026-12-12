@@ -1133,6 +1133,21 @@ def test_switch_prints_each_resumed_thread(accounts, mac, sent, capsys):
     assert "  pending: Title stopped (limit, stopped)" in out
 
 
+def test_dry_run_at_the_limit_describes_the_handoff_it_would_make(accounts, mac, monkeypatch):
+    switcher, home = accounts
+    (home / "thread_history_1.sqlite").unlink()
+    _history(home, ("inProgress", NOW - 10))
+    mac.start_app()
+    mac.spawn_cli(None)
+    _over_limit(monkeypatch, switcher, active_pct=100)
+    events = []
+
+    assert _engine(switcher, events, dry_run=True).tick() is TickOutcome.SWITCHED
+
+    assert "would quit and reopen" in events[-1].warnings[0]
+    assert mac.calls == []
+
+
 def test_switch_now_runs_the_at_limit_handoff_by_hand(monkeypatch):
     from unittest.mock import MagicMock
 

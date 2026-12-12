@@ -509,7 +509,7 @@ class CodexAutoSwitchEngine:
             if self._restart_desktop:
                 from ccswap.codex_desktop import plan
 
-                warning = plan(self.switcher)
+                warning = plan(self.switcher, urgent=trigger == "at-limit")
             else:
                 warning = self._restart_hint()
             self._emit(

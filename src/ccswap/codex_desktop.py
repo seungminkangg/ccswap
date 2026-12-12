@@ -744,14 +744,17 @@ def status(switcher: CodexAccountSwitcher) -> dict[str, Any]:
     }
 
 
-def plan(switcher: CodexAccountSwitcher) -> str:
+def plan(switcher: CodexAccountSwitcher, urgent: bool = False) -> str:
     """Describe, without side effects, what a switch would do to the desktop."""
     report = status(switcher)
-    if report["blocked"]:
-        return f"would refuse the desktop handoff: {report['blocked']}"
+    blocked = report["blocked"]
+    if urgent and report["bundle"]:  # At the limit Codex CLI sessions do not hold it.
+        blocked = scan_desktop(switcher.codex_home).problem(report["otherCodexPids"])
+    if blocked:
+        return f"would refuse the desktop handoff: {blocked}"
     if not report["running"]:
         return "Codex desktop is not running; it will not be opened"
-    if report["activity"] != "idle":
+    if report["activity"] != "idle" and not urgent:
         return f"would wait for Codex desktop to go idle ({report['detail']})"
     return f"would quit and reopen Codex desktop ({report['bundle']})"
 
