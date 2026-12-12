@@ -1072,6 +1072,26 @@ def test_a_cut_off_turn_whose_queue_failed_is_retried_at_the_next_restart(accoun
     assert [c[3] for c in sent() if c[0] == "/fake/codex"] == ["user", "user"]
 
 
+def test_a_history_read_error_after_queueing_still_opens_the_thread_link(
+        accounts, mac, sent, monkeypatch):
+    switcher, home = accounts
+    _threads(home, ("a", 0, "failed", LIMIT, 600, {}))
+    real, queued = codex_desktop._turn, []
+
+    def turn(*args):
+        if queued:  # The app checkpoints right after the queue took the item.
+            raise sqlite3.OperationalError("database is locked")
+        return real(*args)
+
+    monkeypatch.setattr(codex_desktop, "_turn", turn)
+    mac.on_run = lambda argv: argv == _queue("a") and queued.append(argv)
+
+    report = codex_desktop.resume_threads(switcher, BUNDLE)
+
+    assert [(p["id"], p["status"]) for p in report] == [("a", "pending")]
+    assert ["open", "-g", "codex://threads/a"] in sent()
+
+
 def test_unanswered_wake_falls_back_and_a_failed_queue_is_retried(accounts, mac, sent):
     switcher, home = accounts
     set_setting(switcher.backup_dir, "codex.resumeAfterRestart", "true")
@@ -1116,10 +1136,12 @@ def test_resume_cap_age_window_and_archived_threads_are_logged(accounts, mac, se
 
     report = codex_desktop.resume_threads(switcher, BUNDLE)
 
-    assert [p["id"] for p in report] == ["first"]
-    (warning,) = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert "(second)" in warning and "(stale)" in warning and "(shelved)" in warning
-    assert "ancient" not in warning
+    assert [(p["id"], p["status"]) for p in report] == [("first", "pending")]
+    left, pending = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert "(second)" in left and "(stale)" in left and "(shelved)" in left
+    assert "ancient" not in left
+    # A continue the app never took still waits in the thread's queue.
+    assert "pending limit thread first" in pending and "queued continue waits" in pending
 
 
 def test_recovery_continues_the_turns_an_interrupted_handoff_captured(accounts, mac, sent):

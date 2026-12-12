@@ -616,7 +616,13 @@ def resume_threads(switcher: CodexAccountSwitcher, bundle: str,
         _logger.warning("Codex resume leaves threads alone: %s", "; ".join(
             f"{len(ids)} {why} ({', '.join(ids)})" for why, ids in left.items()))
     history = _latest_db(home, "thread_history")
-    moved_on = lambda p: _turn(history, p["history"], p["turn"])[1]  # noqa: E731
+
+    def moved_on(p: dict) -> bool:  # A read error only cuts a wait short; the links still go.
+        try:
+            return _turn(history, p["history"], p["turn"])[1]
+        except sqlite3.Error:
+            return False
+
     # Only a turn the quit really cut off (a clean quit marks it interrupted).
     plan = [p for p in plan if p["reason"] == "limit"
             or _turn(history, p["history"], p["turn"]) == ("interrupted", False)]
@@ -654,8 +660,11 @@ def resume_threads(switcher: CodexAccountSwitcher, bundle: str,
         if moved_on(p):
             p["status"] = "delivered"
     for p in plan:
-        _logger.info("Codex resume: %s %s thread %s %r", p["status"], p["reason"], p["id"],
-                     p["title"])
+        # A pending continue stays in the app's queue and runs once the thread idles.
+        waits = p["status"] == "pending"
+        _logger.log(logging.WARNING if waits else logging.INFO,
+                    "Codex resume: %s %s thread %s %r%s", p["status"], p["reason"], p["id"],
+                    p["title"], " (a queued continue waits in it)" if waits else "")
     if not plan:
         _logger.info("Codex resume: no stopped thread to continue")
     return plan
