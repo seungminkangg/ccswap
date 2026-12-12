@@ -1465,3 +1465,17 @@ def test_config_set_reaches_a_running_codex_engine_without_a_restart(env, monkey
 
     assert ctl.states["codex"].engine is first and not first.stopped
     assert first.settings.codex_threshold == 70
+
+
+def test_plan_label_follows_the_saved_login_not_the_plan_recorded_at_add(accounts):
+    """An account upgraded after `codex add` kept its old label (support@ read Free while Pro)."""
+    from tests.test_codex import _auth_with_plan
+
+    switcher, _home = accounts
+    data = switcher._read_sequence()
+    data["accounts"]["1"]["planType"] = "free"
+    switcher._write_sequence(data)
+    switcher._credential_path("1").write_text(
+        json.dumps(_auth_with_plan("one@example.com", "acct-1", "pro")), encoding="utf-8")
+
+    assert switcher._account_plan("1", switcher._read_sequence()["accounts"]["1"], "2") == "pro"

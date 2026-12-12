@@ -326,13 +326,12 @@ class CodexAccountSwitcher:
         from ccswap.codex_session import sessions_absent
 
         if sessions_absent(self):
-            stored = account.get("planType", "")
-            if stored:
-                return stored
+            # The saved login outranks the plan recorded at `add`: an upgrade changes only the token.
             try:
-                return _plan_type_from_auth(self._read_account_auth(number) or {})
+                saved = _plan_type_from_auth(self._read_account_auth(number) or {})
             except (ConfigError, OSError, ValueError, TypeError):
-                return ""
+                saved = ""
+            return saved or account.get("planType", "")
         try:
             with FileLock(self.lock_file, timeout=2):
                 effective = self._effective_account_auth(number, allow_refresh=False)
