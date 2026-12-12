@@ -1012,6 +1012,28 @@ def test_a_thread_whose_turns_carry_its_rollout_history_id_is_continued(accounts
     assert sent() == [_queue("split"), ["open", "-g", "codex://threads/wake/split"]]
 
 
+def test_only_captured_turns_the_quit_interrupted_get_a_continue(accounts, mac, sent):
+    switcher, home = accounts
+    set_setting(switcher.backup_dir, "codex.resumeAfterRestart", "true")
+    _threads(home, ("cut", 0, "inProgress", None, 60, {}),
+             ("finished", 0, "inProgress", None, 50, {}),
+             ("cli-owned", 0, "inProgress", None, 40, {}))  # Still running elsewhere.
+    mac.start_app()
+
+    def app(argv):
+        if argv[0] == "osascript":
+            _turns(home, "UPDATE thread_turns SET status = 'completed', completed_at = ?"
+                         " WHERE thread_id = 'finished'", int(time.time()))
+            _quit_cuts(home, keep_running="cli-owned")
+
+    mac.on_run = app
+
+    result = switcher.switch_to("1", json_output=True, urgent=True)
+
+    assert [p["id"] for p in result["resumed"]] == ["cut"]
+    assert [c[3] for c in sent() if c[0] == "/fake/codex"] == ["cut"]
+
+
 def test_a_turn_that_starts_during_the_quit_is_continued_too(accounts, mac, sent):
     switcher, home = accounts
     set_setting(switcher.backup_dir, "codex.resumeAfterRestart", "true")
