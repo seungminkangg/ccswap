@@ -570,8 +570,6 @@ def resume_threads(switcher: CodexAccountSwitcher, bundle: str,
     if left:
         _logger.warning("Codex resume leaves threads alone: %s", "; ".join(
             f"{len(ids)} {why} ({', '.join(ids)})" for why, ids in left.items()))
-    if not plan:
-        return []
     history = _latest_db(home, "thread_history")
     moved_on = lambda p: _turn(history, p["id"], p["turn"])[1]  # noqa: E731
     # Only a turn the quit really cut off (a clean quit marks it interrupted).
@@ -613,6 +611,8 @@ def resume_threads(switcher: CodexAccountSwitcher, bundle: str,
     for p in plan:
         _logger.info("Codex resume: %s %s thread %s %r", p["status"], p["reason"], p["id"],
                      p["title"])
+    if not plan:
+        _logger.info("Codex resume: no stopped thread to continue")
     return plan
 
 

@@ -1026,6 +1026,15 @@ def test_desktop_status_lists_the_threads_a_handoff_would_continue(accounts, mac
     assert mac.calls == []
 
 
+def test_resume_with_nothing_to_continue_still_leaves_a_log_line(accounts, mac, sent, caplog):
+    switcher, home = accounts
+    _threads(home, ("done", 0, "completed", None, 600, {}))
+    caplog.set_level(logging.INFO, logger="ccswap")
+
+    assert codex_desktop.resume_threads(switcher, BUNDLE) == []
+    assert "Codex resume: no stopped thread to continue" in caplog.text
+
+
 def test_resume_is_off_by_default(accounts, mac, sent):
     switcher, home = accounts
     _threads(home, ("stopped", 0, "failed", LIMIT, 600, {}))
