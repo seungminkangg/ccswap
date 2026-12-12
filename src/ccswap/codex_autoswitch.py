@@ -378,11 +378,11 @@ class CodexAutoSwitchEngine:
         active_reset = resets[current]
 
         # The active account differs from where the engine last landed: the user
-        # switched by hand. Keep that choice while the account is spent; adopt it
-        # as the engine's own once it is usable so a later limit still moves on.
+        # switched by hand. Keep that choice past the threshold, not at the limit
+        # where it only fails turns; adopt it once usable so a limit still moves on.
         landed_on = self._read_state().get("lastSwitchTo")
         if landed_on is not None and str(landed_on) != str(current):
-            if not below_threshold:
+            if not below_threshold and active_headroom > 0:
                 self._emit(NoSwitchEvent(
                     reason="manual-switch",
                     detail=f"keeping account {current}, chosen by hand",

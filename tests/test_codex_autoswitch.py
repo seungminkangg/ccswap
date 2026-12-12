@@ -443,10 +443,10 @@ def _seed_auto_landing(tmp_path, number):
     )
 
 
-def test_a_hand_switch_onto_an_exhausted_account_is_not_undone(tmp_path):
+def test_a_hand_switch_is_kept_past_the_threshold_but_not_at_the_limit(tmp_path):
     _seed_auto_landing(tmp_path, "2")
     switcher = FakeCodexSwitcher(
-        tmp_path, (_account("1", 100, active=True), _account("2", 20))
+        tmp_path, (_account("1", 95, active=True), _account("2", 20))
     )
     events = []
     engine = CodexAutoSwitchEngine(
@@ -456,6 +456,10 @@ def test_a_hand_switch_onto_an_exhausted_account_is_not_undone(tmp_path):
     assert engine.tick() is TickOutcome.NO_ACTION
     assert switcher.switched_to == []
     assert events[-1].reason == "manual-switch"
+
+    switcher.accounts = (_account("1", 100, active=True), _account("2", 20))
+    assert engine.tick() is TickOutcome.SWITCHED  # A spent hand pick only fails turns.
+    assert switcher.switched_to == ["2"]
 
 
 def test_a_hand_switch_is_adopted_once_its_account_is_usable(tmp_path):
