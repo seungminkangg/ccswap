@@ -41,6 +41,7 @@ The Codex desktop app (bundle ID `com.openai.codex`, installed as `Codex.app` or
 ```bash
 ccswap config set codex.restartDesktop true   # every Codex switch path: manual, rotation, auto, menu bar
 ccswap codex switch 2 --restart-desktop       # one switch only (--no-restart-desktop skips it)
+ccswap codex switch 2 --now                   # do not wait for a busy desktop (the at-limit handoff, by hand)
 ccswap codex desktop                          # current state: running bundle, idle/busy, blockers
 ccswap codex desktop --json
 ```
@@ -50,7 +51,7 @@ The default is off, which keeps the switch-and-restart-yourself behaviour above.
 With the setting on, a switch:
 
 1. Finds exactly one desktop instance of your user. Two instances or a desktop that uses a different `CODEX_HOME` refuse the switch with the account unchanged. Another `codex` process (CLI, IDE plugin) sharing the same `CODEX_HOME` could write the old login back, so the switch waits for it to exit (`desktop-busy`, as in step 2). An auto-switch at the limit does not wait for these: it goes ahead and names their PIDs in the result, since those sessions keep the old login until you restart them. A `codex` running in another `CODEX_HOME` (for example `ccswap codex run`) does not block.
-2. Waits while the desktop is working (an auto-switch at the limit does not wait): any turn started since the app launched is still `inProgress` in Codex's thread history, or the history was written in the last 60 seconds. Missing or unreadable history also waits; ccswap never assumes idle. A waiting switch changes nothing, reports `desktop-busy` (exit code 1 for `codex switch`), and auto-switch retries on the next poll without starting its cooldown.
+2. Waits while the desktop is working (an auto-switch at the limit does not wait): any turn started since the app launched is still `inProgress` in Codex's thread history, or the history was written in the last 60 seconds. Missing or unreadable history also waits; ccswap never assumes idle. A waiting switch changes nothing, reports `desktop-busy` (exit code 1 for `codex switch`) with how many running threads `ccswap codex switch N --now` would interrupt and continue, and auto-switch retries on the next poll without starting its cooldown; the menu bar shows one notification per wait. `--now` switches as an auto-switch at the limit does: it waits neither for the running turns nor for Codex CLI sessions, and prints each continued thread with its status.
 3. Asks the app to quit normally (the same Apple Event as ⌘Q) and waits up to 30 seconds for the app and its `codex` app-servers to exit (other helpers may outlive it; they cannot write `auth.json`). A refused or slow quit (for example a confirmation dialog) stops the switch with the account unchanged. ccswap never sends signals or kills Codex.
 4. Switches `auth.json` through the regular locked, lineage-checked switch, holding Codex's own `$CODEX_HOME/auth.lock` (at most 5 seconds) so a token refresh cannot interleave. If that fails, the app is reopened on the unchanged login.
 5. Reopens the same bundle that was running, waits for its app-server, and confirms the selected login is active. A desktop that was not running is not opened; selecting the already-active account does nothing.
