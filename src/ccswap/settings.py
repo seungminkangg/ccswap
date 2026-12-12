@@ -596,7 +596,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         ),
         SettingSpec(
             "codex", "resumeAfterRestart", "resume_after_restart", "bool",
-            help="After a desktop restart, continue threads the usage limit stopped",
+            help="After a desktop restart, continue threads the usage limit or the restart stopped",
         ),
         SettingSpec(
             "telemetry", "enabled", "enabled", "bool",
