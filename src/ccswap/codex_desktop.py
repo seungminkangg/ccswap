@@ -51,7 +51,7 @@ from ccswap.settings import atomic_write_json
 if TYPE_CHECKING:
     from ccswap.codex import CodexAccountSwitcher
 
-_logger = logging.getLogger("claude-swap")
+_logger = logging.getLogger("ccswap")  # The logger logging_config gives a file.
 
 BUNDLE_ID = "com.openai.codex"
 MARKER_FILENAME = "desktop_handoff.json"
@@ -624,6 +624,8 @@ def switch_with_desktop(
         # Everything _switch_auth could refuse, checked before costing a restart.
         switcher._switch_preflight(identifier)
 
+        _logger.info("Codex desktop handoff to Account %s: quitting %s (%s)",
+                     number, app.bundle, detail or state)
         failure = quit_app(app)
         if failure is None:
             try:

@@ -8,6 +8,7 @@ Accounts are synthetic and go through the real locked ``_switch_auth``.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import subprocess
@@ -169,6 +170,19 @@ def test_idle_desktop_is_quit_switched_and_reopened(accounts, mac):
     assert old_main not in mac.apps() and len(mac.apps()) == 1
     assert _live(home) == _auth("one@example.com", "acct-1")
     assert codex_desktop.pending_handoff(switcher) is None
+
+
+def test_handoff_logs_reach_the_ccswap_logger(accounts, mac, caplog):
+    # Only "ccswap" has the file handler since the package rename; lines sent to
+    # "claude-swap" were dropped from Dec 4 on.
+    switcher, _home = accounts
+    mac.start_app()
+    caplog.set_level(logging.INFO, logger="ccswap")
+
+    switcher.switch_to("1", json_output=True)
+
+    assert any(r.name == "ccswap" and "Codex desktop handoff" in r.getMessage()
+               for r in caplog.records)
 
 
 def test_desktop_not_running_switches_without_launching(accounts, mac):
