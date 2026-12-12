@@ -236,6 +236,7 @@ class MenuBarController:
         self._events: list = []  # engine threads -> main: (pid, event)
         self._calls: list = []  # action thread -> main: (fn, args), run by tick()
         self._errors_surfaced: dict[str, dict[str, float]] = {}
+        self._held: set[str] = set()  # providers whose engine switch waits on the desktop
         self._last_usage_log: dict = {}  # (provider, account num) -> last-logged key
         self._checked_at: float | None = None
         self._last_health: tuple[str, bool] | None = None
@@ -609,9 +610,19 @@ class MenuBarController:
             state, spec = self.states[pid], self.providers[pid]
             own = "" if pid == "claude" else f"{spec.label} "  # Claude keeps its plain titles
             kind = ev.kind
+            if kind == "no-switch":  # One note per desktop hold; any other outcome ends it.
+                if ev.reason != "desktop-busy":
+                    self._held.discard(pid)
+                elif pid not in self._held:
+                    self._held.add(pid)
+                    self.notify(APP, f"{own}switch waiting", ev.detail)
+                continue
             if kind == "switch" and not getattr(ev, "dry_run", False):
+                self._held.discard(pid)
                 title = "Auto-switched account" if not own else f"{own}auto-switched account"
-                self.notify(APP, title, ev.human())
+                # Codex: the desktop handoff's outcome and how many threads it continued.
+                extra = getattr(ev, "warnings", None) if own else None
+                self.notify(APP, title, f"{ev.human()}. {extra[0]}" if extra else ev.human())
                 self.refresh(pid)  # reflect the switch promptly
             elif kind == "all-exhausted":
                 title = f"All {own}accounts exhausted"
@@ -755,7 +766,12 @@ class MenuBarController:
     def switch_to(self, provider_id: str, number: int) -> bool:
         spec = self.providers.get(provider_id)
         sw = self._usable(provider_id, spec and spec.capabilities.switch)
-        if sw is None or not self._guard(lambda: sw.switch_to(str(number))):
+        result = []
+        if sw is None or not self._guard(lambda: result.append(sw.switch_to(str(number)))):
+            return False
+        if isinstance(result[0], dict) and result[0].get("switched") is False:  # held or a no-op
+            self.notify(APP, f"{spec.label} account not switched",
+                        result[0].get("message") or result[0].get("reason", ""))
             return False
         self._notified_switch(spec)
         return self._done(provider_id)

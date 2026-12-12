@@ -1078,6 +1078,8 @@ def test_polled_process_scan_takes_the_no_fork_spawn_path(monkeypatch):
 
 # ---- what the owner sees: holds, --now, the menu bar --------------------------
 
+from tests.test_menubar_controller import env  # noqa: E402, F401  (fixture)
+
 
 def test_engine_hold_and_switch_lines_reach_the_ccswap_logger(accounts, mac, monkeypatch, caplog):
     # codex_autoswitch logged to "claude-swap", which has no handler since the
@@ -1188,3 +1190,39 @@ def test_desktop_status_prints_what_a_handoff_would_continue(monkeypatch, capsys
     cli._codex_desktop_status(object(), False)
 
     assert "continue: Fix it (interrupted, t1)" in capsys.readouterr().out
+
+
+def test_menu_switch_held_by_the_desktop_says_why(env, monkeypatch):  # noqa: F811
+    held = {"switched": False, "reason": "desktop-busy",
+            "message": "Waiting for Codex desktop to go idle; account unchanged."}
+    monkeypatch.setattr(env.sw["codex"], "switch_to", lambda _identifier: held)
+
+    assert env.ctl.switch_to("codex", 1) is False
+    assert env.notes == [("ccswap", "Codex account not switched", held["message"])]
+
+
+def test_engine_hold_notifies_once_per_hold_and_the_handoff_sums_up(env):  # noqa: F811
+    from ccswap.autoswitch import NoSwitchEvent, SwitchEvent
+
+    def tick(*events):
+        for event in events:
+            env.ctl._on_engine_event("codex", event)
+        env.ctl.tick()
+
+    tick(NoSwitchEvent("desktop-busy", "Waiting A"), NoSwitchEvent("desktop-busy", "Waiting B"))
+    tick(NoSwitchEvent("desktop-busy", "Waiting C"))
+    tick(NoSwitchEvent("below-threshold"))  # The hold ended without a switch.
+    tick(NoSwitchEvent("desktop-busy", "Waiting D"))
+    summary = ("Codex desktop restarted on Account 1. "
+               "Continuing 2 stopped thread(s) in Codex desktop, 1 not confirmed.")
+    tick(SwitchEvent(trigger="at-limit", from_ref={"number": 2},
+                     to_ref={"number": 1, "email": "a@x.com"}, warnings=[summary]),
+         NoSwitchEvent("desktop-busy", "Waiting E"))
+
+    assert [note[1:] for note in env.notes] == [
+        ("Codex switch waiting", "Waiting A"),
+        ("Codex switch waiting", "Waiting D"),
+        ("Codex auto-switched account",
+         f"Switched Account-2 -> Account-1 (a@x.com) (at-limit). {summary}"),
+        ("Codex switch waiting", "Waiting E"),
+    ]
