@@ -615,8 +615,9 @@ class MenuBarController:
             state, spec = self.states[pid], self.providers[pid]
             own = "" if pid == "claude" else f"{spec.label} "  # Claude keeps its plain titles
             kind = ev.kind
-            if kind == "no-switch":  # One note per desktop hold; any other outcome ends it.
-                if ev.reason != "desktop-busy":
+            if kind == "no-switch":  # One note per desktop hold; an outcome that settles it ends it.
+                if ev.reason not in ("desktop-busy", "active-usage-unknown", "cooldown",
+                                     "desktop-recovered", "desktop-switch-in-progress"):
                     self._held.discard(pid)
                 elif pid not in self._held:
                     self._held.add(pid)

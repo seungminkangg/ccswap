@@ -1425,6 +1425,18 @@ def test_engine_hold_notifies_once_per_hold_and_the_handoff_sums_up(env):  # noq
     ]
 
 
+def test_transient_no_switch_reasons_do_not_end_a_hold(env):  # noqa: F811
+    from ccswap.autoswitch import NoSwitchEvent
+
+    for event in (NoSwitchEvent("desktop-busy", "Waiting A"),
+                  NoSwitchEvent("active-usage-unknown"),  # One failed usage fetch.
+                  NoSwitchEvent("desktop-busy", "Waiting B")):
+        env.ctl._on_engine_event("codex", event)
+        env.ctl.tick()
+
+    assert [note[1:] for note in env.notes] == [("Codex switch waiting", "Waiting A")]
+
+
 def test_config_set_reaches_a_running_codex_engine_without_a_restart(env, monkeypatch):  # noqa: F811
     # A restart waits at most 120 s for the running tick, and an at-limit
     # handoff tick can run longer; the new engine then stops for good.
