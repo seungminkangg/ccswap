@@ -95,6 +95,7 @@ class FakeEngine:
 
     def __init__(self, switcher, settings, on_event, *, dry_run=False):
         self.switcher, self.on_event, self.stopped = switcher, on_event, False
+        self.settings = settings
         self.crash: Exception | None = None
         FakeEngine.instances.append(self)
 
