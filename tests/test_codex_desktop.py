@@ -787,24 +787,29 @@ def _threads(home, *rows, written_ago: float = 3600) -> None:
     """Newer thread history + state DBs: (thread, ordinal, status, error, ago, extra).
 
     ``ago`` is when the turn ended, or for an ``inProgress`` turn when it started.
+    ``extra["history"]`` stores the turns under that id, as Codex does for a
+    thread whose rollout is ``rollout-<ts>-<thread>_<history>.jsonl``.
     """
     history = sqlite3.connect(home / "thread_history_2.sqlite")
     history.execute("CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, rollout_ordinal"
                     " INTEGER, status TEXT, error_json TEXT, started_at INTEGER,"
                     " completed_at INTEGER)")
     state = sqlite3.connect(home / "state_5.sqlite")
-    state.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, archived INTEGER,"
-                  " thread_source TEXT, source TEXT, model TEXT, reasoning_effort TEXT,"
-                  " title TEXT, name TEXT)")
+    state.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT,"
+                  " archived INTEGER, thread_source TEXT, source TEXT, model TEXT,"
+                  " reasoning_effort TEXT, title TEXT, name TEXT)")
     for thread, ordinal, status, error, ago, extra in rows:
         at = int(time.time() - ago)
         started, done = (at, None) if status == "inProgress" else (at - 5, at)
+        turns_of = extra.get("history", thread)
         history.execute("INSERT INTO thread_turns VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (thread, f"{thread}-{ordinal}", ordinal, status, error, started, done))
-        state.execute("INSERT OR IGNORE INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                      (thread, str(home), extra.get("archived", 0), extra.get("thread_source"),
-                       extra.get("source", "vscode"), "gpt-test", "high", f"Title {thread}",
-                       extra.get("name")))
+                        (turns_of, f"{turns_of}-{ordinal}", ordinal, status, error, started, done))
+        rollout = (f"{home}/sessions/rollout-2026-12-12T00-00-00-{thread}"
+                   + (f"_{turns_of}" if turns_of != thread else "") + ".jsonl")
+        state.execute("INSERT OR IGNORE INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                      (thread, rollout, str(home), extra.get("archived", 0),
+                       extra.get("thread_source"), extra.get("source", "vscode"), "gpt-test",
+                       "high", f"Title {thread}", extra.get("name")))
     for con in (history, state):
         con.commit()
         con.close()
@@ -870,7 +875,7 @@ def test_restart_resumes_limit_stopped_threads_once(accounts, mac, sent):
     assert result["desktop"]["state"] == "restarted"
     assert result["desktop"]["resumed"] == ["stopped"]
     assert result["resumed"] == [{"id": "stopped", "turn": "stopped-1", "title": "Title stopped",
-                                  "reason": "limit", "status": "pending"}]
+                                  "reason": "limit", "history": "stopped", "status": "pending"}]
     assert "Continuing 1 stopped thread" in result["desktop"]["message"]
     # Queued in the app's own queue, then woken there; no separate `codex exec`.
     # No new turn showed up, so the proven thread link followed the wake.
@@ -943,10 +948,43 @@ def test_urgent_handoff_continues_the_turns_it_interrupted(accounts, mac, sent, 
     assert [list(pair) for pair in markers[0]["inflight"]] == [
         ["shelved", "shelved-0"], ["goal", "goal-0"], ["self", "self-0"], ["user", "user-0"]]
     assert result["resumed"] == [{"id": "user", "turn": "user-0", "title": "Title user",
-                                  "reason": "interrupted", "status": "delivered"}]
+                                  "reason": "interrupted", "history": "user",
+                                  "status": "delivered"}]
     assert sent() == [_queue("user"), ["open", "-g", "codex://threads/wake/user"]]
     assert "1 archived (shelved)" in caplog.text
     assert "Codex resume: delivered interrupted thread user" in caplog.text
+
+
+def _quit_cuts(home, keep_running: str = "") -> None:
+    """A clean quit marks the running turns interrupted (``keep_running`` aside)."""
+    _turns(home, "UPDATE thread_turns SET status = 'interrupted', completed_at = ?"
+                 " WHERE status = 'inProgress' AND thread_id != ?", int(time.time()), keep_running)
+
+
+def test_a_thread_whose_turns_carry_its_rollout_history_id_is_continued(accounts, mac, sent):
+    # 14 live threads have a rollout-<ts>-<id>_<history>.jsonl: thread_turns keys
+    # their turns by <history>, while the threads row, goals, the app's queue and
+    # its links use <id>. One of them was cut off on 2026-12-10 and never continued.
+    switcher, home = accounts
+    set_setting(switcher.backup_dir, "codex.resumeAfterRestart", "true")
+    _threads(home, ("split", 1, "inProgress", None, 60, {"history": "hist"}),
+             ("split", 0, "failed", LIMIT, 600, {}))  # Its turns from before the split.
+    mac.start_app()
+
+    def app(argv):
+        if argv[0] == "osascript":
+            _quit_cuts(home)
+        elif argv == ["open", "-g", "codex://threads/wake/split"]:
+            _start_turn(home, "hist")
+
+    mac.on_run = app
+
+    result = switcher.switch_to("1", json_output=True, urgent=True)
+
+    assert result["resumed"] == [{"id": "split", "turn": "hist-1", "title": "Title split",
+                                  "reason": "interrupted", "history": "hist",
+                                  "status": "delivered"}]
+    assert sent() == [_queue("split"), ["open", "-g", "codex://threads/wake/split"]]
 
 
 def test_unanswered_wake_falls_back_and_a_failed_queue_is_retried(accounts, mac, sent):

@@ -432,10 +432,15 @@ def _query(db: Path, sql: str, args: tuple) -> list[tuple]:
 
 # A thread a handoff may continue is a top-level desktop thread: a subagent is
 # continued by its parent, and agent-created threads and CLI runs are not the
-# desktop's to restart. Returns (archived, title).
-_TOP_LEVEL = """
-    SELECT archived, substr(COALESCE(NULLIF(name, ''), title), 1, 80) FROM threads
-    WHERE id = ? AND source NOT LIKE '%"subagent"%' AND source NOT IN ('cli', 'exec')
+# desktop's to restart. Looked up by the id thread_turns files its turns under:
+# the thread's own, or for rollout-<ts>-<id>_<history>.jsonl (14 live threads)
+# <history>, the turns left under <id> being past ones. The app's queue, goals
+# and links use <id>. Returns (id, archived, title).
+_TOP_LEVEL = r"""
+    SELECT id, archived, substr(COALESCE(NULLIF(name, ''), title), 1, 80) FROM threads
+    WHERE (id = ?1 AND rollout_path NOT LIKE '%-' || ?1 || '\_%' ESCAPE '\'
+           OR rollout_path LIKE '%\_' || ?1 || '.jsonl' ESCAPE '\')
+      AND source NOT LIKE '%"subagent"%' AND source NOT IN ('cli', 'exec')
       AND COALESCE(thread_source, '') NOT IN ('agent_created_thread', 'subagent')"""
 
 
@@ -506,18 +511,18 @@ def _resume_plan(home: Path, ledger: dict, inflight: Iterable[tuple[str, str]], 
     left: dict[str, list[str]] = {"archived": [], "stopped over 6 h ago": []}
     seen = set()
     for thread, turn, reason, at in stops:
-        if thread in seen or turn in ledger or thread in goals:
+        row = [] if turn in ledger else _query(state, _TOP_LEVEL, (thread,))
+        if not row or row[0][0] in seen or row[0][0] in goals:
             continue
-        seen.add(thread)
-        row = _query(state, _TOP_LEVEL, (thread,))
-        if not row:
-            continue
-        if row[0][0]:
-            left["archived"].append(thread)
+        sid, archived, title = row[0]
+        seen.add(sid)
+        if archived:
+            left["archived"].append(sid)
         elif now - at > RESUME_WINDOW_S:
-            left["stopped over 6 h ago"].append(thread)
-        else:
-            plan.append({"id": thread, "turn": turn, "title": row[0][1], "reason": reason})
+            left["stopped over 6 h ago"].append(sid)
+        else:  # "history": the id thread_turns keeps this turn under.
+            plan.append({"id": sid, "turn": turn, "title": title, "reason": reason,
+                         "history": thread})
     left[f"over the {RESUME_MAX}-thread cap"] = [p["id"] for p in plan[RESUME_MAX:]]
     return plan[:RESUME_MAX], {why: ids for why, ids in left.items() if ids}
 
@@ -571,10 +576,10 @@ def resume_threads(switcher: CodexAccountSwitcher, bundle: str,
         _logger.warning("Codex resume leaves threads alone: %s", "; ".join(
             f"{len(ids)} {why} ({', '.join(ids)})" for why, ids in left.items()))
     history = _latest_db(home, "thread_history")
-    moved_on = lambda p: _turn(history, p["id"], p["turn"])[1]  # noqa: E731
+    moved_on = lambda p: _turn(history, p["history"], p["turn"])[1]  # noqa: E731
     # Only a turn the quit really cut off (a clean quit marks it interrupted).
-    plan = [p for p in plan
-            if p["reason"] == "limit" or _turn(history, p["id"], p["turn"]) == ("interrupted", False)]
+    plan = [p for p in plan if p["reason"] == "limit"
+            or _turn(history, p["history"], p["turn"]) == ("interrupted", False)]
     cut = [p for p in plan if p["reason"] == "interrupted"]
     if cut:
         _wait(lambda: all(map(moved_on, cut)), RESUME_GRACE_S)
