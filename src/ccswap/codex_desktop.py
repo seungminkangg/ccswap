@@ -101,13 +101,15 @@ class DesktopScan:
     def app(self) -> DesktopApp | None:
         return self.apps[0] if len(self.apps) == 1 else None
 
-    def problem(self) -> str | None:
+    def problem(self, allow: list[int] | tuple[int, ...] = ()) -> str | None:
+        """Why a handoff cannot go ahead; outside writers in ``allow`` are accepted."""
         if self.issues:
             return "; ".join(self.issues)
         if len(self.apps) > 1:
             return f"{len(self.apps)} Codex desktop instances are running"
-        if self.others:
-            pids = ", ".join(map(str, self.others))
+        others = [pid for pid in self.others if pid not in allow]
+        if others:
+            pids = ", ".join(map(str, others))
             return (f"another Codex process (PID {pids}) shares this CODEX_HOME; "
                     "quit it first so it cannot write the old login back")
         return None
@@ -584,8 +586,9 @@ def switch_with_desktop(
 ) -> dict[str, Any]:
     """Switch ``auth.json`` and restart a running, idle Codex desktop around it.
 
-    ``urgent`` (the active login is at its limit) skips the idle wait: every
-    turn is already failing, and the restart resumes the limit-stopped ones."""
+    ``urgent`` (the active login is at its limit) skips the idle wait and the
+    wait for Codex CLI sessions sharing ``CODEX_HOME``: every turn is already
+    failing, and the restart resumes the stopped ones."""
     from ccswap.codex import _codex_restart_hint
 
     lock = FileLock(switcher.backup_dir / ".codex_desktop.lock", timeout=1.0)
@@ -608,11 +611,16 @@ def switch_with_desktop(
         if (len(scan.apps) == 1 and scan.others
                 and stop_idle_daemon(switcher.codex_home, scan.others)):
             scan = scan_desktop(switcher.codex_home)
-        if len(scan.apps) == 1 and scan.others:
+        # At the limit every turn already fails, so open Codex CLI sessions (an
+        # idle TUI can stay open for days) no longer hold the switch; they keep
+        # the old login until restarted, and Codex's guarded refresh refuses to
+        # write it back over the new one.
+        shared = list(scan.others) if urgent and len(scan.apps) == 1 else []
+        if len(scan.apps) == 1 and scan.others and not shared:
             # A CLI run (or a thread we resumed) is transient: wait, not an error.
             return _stay(switcher, "desktop-busy",
                          f"Waiting for {scan.problem()}; account unchanged.", json_output)
-        problem = scan.problem()
+        problem = scan.problem(shared)
         if problem:
             raise SwitchError(f"Codex desktop handoff refused: {problem}; account unchanged")
         app = scan.app
@@ -635,7 +643,7 @@ def switch_with_desktop(
         if failure is None:
             after = scan_desktop(switcher.codex_home)  # Immediately before the write.
             failure = ("Codex desktop reopened during the switch" if after.apps
-                       else after.problem())
+                       else after.problem(shared))
         if failure:
             _clear_marker(switcher)
             if _gone(app) and not scan_desktop(switcher.codex_home).apps:
@@ -674,6 +682,11 @@ def switch_with_desktop(
         else:
             message = f"Codex desktop restarted on Account {number}."
             state = "restarted"
+        if shared:
+            message += (f" Codex CLI sessions (PID {', '.join(map(str, shared))}) keep the "
+                        "old login until restarted.")
+            _logger.warning("Codex switch went ahead past Codex CLI sessions sharing "
+                            "CODEX_HOME (PID %s)", ", ".join(map(str, shared)))
         resumed: list[str] = []
         if state == "restarted" and switcher.resume_after_restart:
             try:
@@ -685,6 +698,7 @@ def switch_with_desktop(
                             "in Codex desktop.")
         result["desktop"] = {"state": state, "message": message, "bundle": app.bundle,
                              **({"recovered": recovered} if recovered else {}),
+                             **({"otherCodexPids": shared} if shared else {}),
                              **({"resumed": resumed} if resumed else {})}
         if not json_output:
             print(f"Switched to Codex Account {number}: {result['to']['email']}")

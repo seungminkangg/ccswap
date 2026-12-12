@@ -287,6 +287,34 @@ def test_codex_cli_sharing_the_home_waits_instead_of_failing(accounts, mac):
     assert "osascript" not in mac.commands() and _live(home) == before
 
 
+def test_urgent_switch_goes_through_a_sharing_codex_cli_with_a_warning(accounts, mac):
+    # 2026-12-12: three idle Codex CLI TUIs held every switch, at the limit too.
+    switcher, home = accounts
+    mac.start_app()
+    cli = mac.spawn_cli(None)
+
+    result = switcher.switch_to("1", json_output=True, urgent=True)
+
+    assert result["switched"] and result["desktop"]["state"] == "restarted"
+    assert f"PID {cli}" in result["desktop"]["message"]
+    assert "keep the old login" in result["desktop"]["message"]
+    assert result["desktop"]["otherCodexPids"] == [cli]
+    assert _live(home) == _auth("one@example.com", "acct-1")
+
+
+def test_auto_switch_at_the_limit_goes_through_a_sharing_codex_cli(accounts, mac, monkeypatch):
+    switcher, _home = accounts
+    mac.start_app()
+    mac.spawn_cli(None)
+    _over_limit(monkeypatch, switcher, active_pct=100)
+    events = []
+
+    assert _engine(switcher, events).tick() is TickOutcome.SWITCHED
+
+    assert switcher.current_account_number() == "1"
+    assert "keep the old login" in events[-1].warnings[0]
+
+
 def _spawn_daemon(mac, home) -> tuple[int, int]:
     """Codex's managed app-server daemon: a pid-update-loop and its server."""
     exe = str(home / "packages/app-server-daemon/releases/0.169.1/bin/codex")
