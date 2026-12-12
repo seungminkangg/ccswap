@@ -775,7 +775,7 @@ class MenuBarController:
         result = []
         if sw is None or not self._guard(lambda: result.append(sw.switch_to(str(number)))):
             return False
-        if isinstance(result[0], dict) and result[0].get("switched") is False:  # held or a no-op
+        if isinstance(result[0], dict) and str(result[0].get("reason")).startswith("desktop-"):  # held
             self.notify(APP, f"{spec.label} account not switched",
                         result[0].get("message") or result[0].get("reason", ""))
             return False

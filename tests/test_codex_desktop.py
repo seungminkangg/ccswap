@@ -1437,6 +1437,14 @@ def test_transient_no_switch_reasons_do_not_end_a_hold(env):  # noqa: F811
     assert [note[1:] for note in env.notes] == [("Codex switch waiting", "Waiting A")]
 
 
+def test_menu_click_on_the_active_account_is_not_a_failure(env, monkeypatch):  # noqa: F811
+    noop = {"switched": False, "reason": "already-active", "message": ""}
+    monkeypatch.setattr(env.sw["codex"], "switch_to", lambda _identifier: noop)
+
+    assert env.ctl.switch_to("codex", 1) is True
+    assert not any("not switched" in note[1] for note in env.notes)
+
+
 def test_config_set_reaches_a_running_codex_engine_without_a_restart(env, monkeypatch):  # noqa: F811
     # A restart waits at most 120 s for the running tick, and an at-limit
     # handoff tick can run longer; the new engine then stops for good.
