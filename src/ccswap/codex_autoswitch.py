@@ -45,6 +45,11 @@ STATE_FILENAME = "codex_autoswitch_state.json"
 STATE_SCHEMA_VERSION = 1
 # After a failed desktop handoff, wait this long before quitting Codex again.
 DESKTOP_BACKOFF_S = 600.0
+# How long a proactive switch waits for the Codex desktop to go idle (and for
+# Codex CLI sessions to close) before it restarts the app anyway: with turns
+# always running it otherwise waits until the login is spent (2026-12-14, from
+# 96%), and the restart continues what it cuts off.
+HOLD_MAX_S = 300.0
 
 
 @dataclass(frozen=True)
@@ -141,6 +146,7 @@ class CodexAutoSwitchEngine:
         self._wake = threading.Event()
         self._warmup = None
         self._last_hold = ""
+        self._hold = (0.0, 0.0)  # (start, latest) of the current desktop-busy stretch.
 
     @property
     def _restart_desktop(self) -> bool:
@@ -539,7 +545,12 @@ class CodexAutoSwitchEngine:
             try:
                 # Only the Codex desktop handoff takes `urgent`; other providers
                 # (Antigravity shares this engine) have no desktop to wait for.
-                extra = {"urgent": True} if self._restart_desktop and trigger == "at-limit" else {}
+                now = self.clock()
+                since, latest = self._hold
+                waiting = latest > 0 and now - latest <= HOLD_MAX_S  # else a new stretch
+                overdue = trigger == "proactive" and waiting and now - since >= HOLD_MAX_S
+                extra = ({"urgent": True}
+                         if self._restart_desktop and (trigger == "at-limit" or overdue) else {})
                 result = self.switcher.switch_to(target, json_output=True, **extra)
             except Exception:
                 if self._restart_desktop:
@@ -549,6 +560,8 @@ class CodexAutoSwitchEngine:
                 raise
             if not result.get("switched"):
                 hold = result.get("reason", "already-active")
+                if hold == "desktop-busy":
+                    self._hold = (since if waiting else now, now)
                 if hold != self._last_hold:  # once per waiting stretch (the message has live counts)
                     self._last_hold = hold
                     _logger.info("Codex switch to %s held (%s: %s)", target, hold,
@@ -566,6 +579,7 @@ class CodexAutoSwitchEngine:
 
         desktop = result.get("desktop")
         self._last_hold = ""
+        self._hold = (0.0, 0.0)
         _logger.info(
             "Codex auto-switched %s -> %s (%s): %s", current, target, trigger,
             desktop["message"] if desktop else "no desktop handoff",

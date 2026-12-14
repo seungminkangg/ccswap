@@ -773,7 +773,11 @@ class MenuBarController:
         spec = self.providers.get(provider_id)
         sw = self._usable(provider_id, spec and spec.capabilities.switch)
         result = []
-        if sw is None or not self._guard(lambda: result.append(sw.switch_to(str(number)))):
+        # A click is the user asking for the account now: the Codex desktop is
+        # restarted without waiting for idle, and continues what that cuts off.
+        now = {"urgent": True} if getattr(sw, "restart_desktop", False) else {}
+        if sw is None or not self._guard(
+                lambda: result.append(sw.switch_to(str(number), **now))):
             return False
         if isinstance(result[0], dict) and str(result[0].get("reason")).startswith("desktop-"):  # held
             self.notify(APP, f"{spec.label} account not switched",

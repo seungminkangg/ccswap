@@ -17,7 +17,7 @@ import time
 
 import pytest
 
-from ccswap import codex, codex_desktop
+from ccswap import codex, codex_autoswitch, codex_desktop
 from ccswap.autoswitch import TickOutcome
 from ccswap.codex_autoswitch import STATE_FILENAME, CodexAutoSwitchEngine
 from ccswap.codex_desktop import Proc
@@ -603,6 +603,43 @@ def test_auto_switch_at_the_limit_does_not_wait_for_a_busy_desktop(accounts, mac
     assert switcher.current_account_number() == "1"
 
 
+def test_a_proactive_switch_stops_waiting_for_a_desktop_that_never_idles(accounts, mac,
+                                                                         monkeypatch):
+    # 2026-12-14: 7 turns and three idle Codex CLI TUIs held the switch from 96%
+    # until the login ran out; the desktop of a busy user is never idle.
+    switcher, home = accounts
+    (home / "thread_history_1.sqlite").unlink()
+    _history(home, ("inProgress", NOW - 10))
+    mac.start_app()
+    _over_limit(monkeypatch, switcher)
+    events, clock = [], [1000.0]
+    engine = _engine(switcher, events, clock=lambda: clock[0])
+
+    assert engine.tick() is TickOutcome.NO_ACTION
+    clock[0] += codex_autoswitch.HOLD_MAX_S - 1
+    assert engine.tick() is TickOutcome.NO_ACTION
+    assert events[-1].reason == "desktop-busy"
+    clock[0] += 1
+    assert engine.tick() is TickOutcome.SWITCHED
+
+    assert switcher.current_account_number() == "1"
+
+
+def test_a_hold_from_an_earlier_stretch_does_not_shorten_the_next_wait(accounts, mac,
+                                                                      monkeypatch):
+    switcher, home = accounts
+    (home / "thread_history_1.sqlite").unlink()
+    _history(home, ("inProgress", NOW - 10))
+    mac.start_app()
+    _over_limit(monkeypatch, switcher)
+    events, clock = [], [1000.0]
+    engine = _engine(switcher, events, clock=lambda: clock[0])
+
+    assert engine.tick() is TickOutcome.NO_ACTION
+    clock[0] += 10 * codex_autoswitch.HOLD_MAX_S  # Back under the threshold meanwhile.
+    assert engine.tick() is TickOutcome.NO_ACTION
+
+
 def test_auto_switch_restarts_an_idle_desktop(accounts, mac, monkeypatch):
     switcher, home = accounts
     mac.start_app()
@@ -1018,6 +1055,7 @@ def test_only_captured_turns_the_quit_interrupted_get_a_continue(accounts, mac, 
     _threads(home, ("cut", 0, "inProgress", None, 60, {}),
              ("finished", 0, "inProgress", None, 50, {}),
              ("cli-owned", 0, "inProgress", None, 40, {}))  # Still running elsewhere.
+    _rollout(home, "cli-owned", written_ago=-60)  # Whoever runs it keeps writing.
     mac.start_app()
 
     def app(argv):
@@ -1032,6 +1070,30 @@ def test_only_captured_turns_the_quit_interrupted_get_a_continue(accounts, mac, 
 
     assert [p["id"] for p in result["resumed"]] == ["cut"]
     assert [c[3] for c in sent() if c[0] == "/fake/codex"] == ["cut"]
+
+
+def _rollout(home, thread: str, written_ago: float) -> None:
+    path = home / "sessions" / f"rollout-2026-12-12T00-00-00-{thread}.jsonl"
+    path.parent.mkdir(exist_ok=True)
+    path.touch()
+    stamp = time.time() - written_ago
+    os.utime(path, (stamp, stamp))
+
+
+def test_a_cut_turn_the_projection_still_shows_running_is_continued(accounts, mac, sent):
+    # 2026-12-13 15:23: the quit aborted a turn (turn_aborted in a 1.4 GB rollout),
+    # thread_turns still said inProgress 8 s later, and the thread got no continue
+    # for 22 minutes. Nothing writes the rollout of a turn whose app is gone.
+    switcher, home = accounts
+    set_setting(switcher.backup_dir, "codex.resumeAfterRestart", "true")
+    _threads(home, ("lagging", 0, "inProgress", None, 60, {}))
+    _rollout(home, "lagging", written_ago=30)
+    mac.start_app()
+
+    result = switcher.switch_to("1", json_output=True, urgent=True)
+
+    assert [(p["id"], p["status"]) for p in result["resumed"]] == [("lagging", "pending")]
+    assert _queue("lagging") in sent()
 
 
 def test_a_turn_that_starts_during_the_quit_is_continued_too(accounts, mac, sent):
@@ -1396,6 +1458,17 @@ def test_menu_switch_held_by_the_desktop_says_why(env, monkeypatch):  # noqa: F8
 
     assert env.ctl.switch_to("codex", 1) is False
     assert env.notes == [("ccswap", "Codex account not switched", held["message"])]
+
+
+def test_a_menu_click_switches_the_codex_desktop_without_waiting(env, monkeypatch):  # noqa: F811
+    seen = []
+    monkeypatch.setattr(env.sw["codex"], "restart_desktop", True, raising=False)
+    monkeypatch.setattr(env.sw["codex"], "switch_to",
+                        lambda identifier, **kw: seen.append((identifier, kw)) or {})
+
+    env.ctl.switch_to("codex", 1)
+
+    assert seen == [("1", {"urgent": True})]
 
 
 def test_engine_hold_notifies_once_per_hold_and_the_handoff_sums_up(env):  # noqa: F811

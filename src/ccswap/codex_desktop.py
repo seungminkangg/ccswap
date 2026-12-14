@@ -477,6 +477,22 @@ def _turn(history: Path, thread: str, turn: str) -> tuple[str | None, bool]:
     return (rows[0][0], bool(rows[0][1])) if rows else (None, False)
 
 
+# A turn a quit cut off, with no later one: marked interrupted, or still
+# inProgress because the projection is behind its rollout (2026-12-13: a turn
+# aborted in a 1.4 GB rollout still read inProgress 8 s later and got no continue).
+_CUT = (("interrupted", False), ("inProgress", False))
+
+
+def _written_since(state: Path | None, thread: str, since: float) -> bool:
+    """Whether the thread's rollout was written after ``since``: another process
+    is running its turn. An unreadable rollout counts as not written."""
+    try:
+        rows = _query(state, "SELECT rollout_path FROM threads WHERE id = ?", (thread,))
+        return bool(rows) and os.path.getmtime(rows[0][0]) > since
+    except (OSError, TypeError, sqlite3.Error):
+        return False
+
+
 def _read_ledger(path: Path, now: float) -> dict[str, float]:
     try:
         ledger = json.loads(path.read_text(encoding="utf-8"))
@@ -545,7 +561,7 @@ def _pending(switcher: CodexAccountSwitcher, now: float) -> list[list]:
         return []
     return [r for r in rows if isinstance(r, list) and len(r) == 3
             and isinstance(r[2], (int, float)) and now - r[2] < RESUME_WINDOW_S
-            and _turn(history, str(r[0]), str(r[1])) == ("interrupted", False)]
+            and _turn(history, str(r[0]), str(r[1])) in _CUT]
 
 
 def _remember_cut(switcher: CodexAccountSwitcher, app: DesktopApp,
@@ -623,13 +639,18 @@ def resume_threads(switcher: CodexAccountSwitcher, bundle: str,
         except sqlite3.Error:
             return False
 
-    # Only a turn the quit really cut off (a clean quit marks it interrupted).
+    # Only a turn the quit really cut off, not one that finished just before it.
     plan = [p for p in plan if p["reason"] == "limit"
-            or _turn(history, p["history"], p["turn"]) == ("interrupted", False)]
+            or _turn(history, p["history"], p["turn"]) in _CUT]
     cut = [p for p in plan if p["reason"] == "interrupted"]
     if cut:
         _wait(lambda: all(map(moved_on, cut)), RESUME_GRACE_S)
-        plan = [p for p in plan if not moved_on(p)]
+        state = _latest_db(home, "state")
+        # Still inProgress with its rollout growing: a Codex CLI is running it.
+        plan = [p for p in plan if not moved_on(p) and not (
+            p["reason"] == "interrupted"
+            and _turn(history, p["history"], p["turn"])[0] == "inProgress"
+            and _written_since(state, p["id"], now))]
     cli = _bundled_cli(bundle)
     env = {**os.environ, "CODEX_HOME": str(home)}
     for p in plan:
