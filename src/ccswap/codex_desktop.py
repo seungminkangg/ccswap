@@ -52,6 +52,7 @@ from typing import TYPE_CHECKING, Any
 from ccswap import spawn
 from ccswap.exceptions import SwitchError
 from ccswap.locking import FileLock
+from ccswap.logging_config import ensure_log_file
 from ccswap.settings import atomic_write_json
 
 if TYPE_CHECKING:
@@ -76,7 +77,8 @@ RESUME_LEDGER = "resumed_turns.json"
 RESUME_PENDING = "interrupted_turns.json"  # Turns a quit cut off, kept until continued.
 # Once for all threads, before a turn the quit interrupted gets a continue: the
 # relaunched app continues some by itself (active-goal threads 32 s after the
-# 2026-12-10 23:33 relaunch; every top-level thread back within 70 s at 21:28).
+# 2026-12-10 23:33 relaunch; every top-level thread back within 70 s at 21:28),
+# but not all: an active /goal it left alone stayed stopped 33 min on 2026-12-15.
 RESUME_GRACE_S = 75.0
 RESUME_WAKE_S = 30.0  # A woken thread started its queued turn within 2 s (2026-12-12).
 RESUME_TAKE_S = 20.0  # How long one thread may take to leave the queue.
@@ -478,8 +480,7 @@ def _turn(history: Path, thread: str, turn: str) -> tuple[str | None, bool]:
 
 
 # A turn a quit cut off, with no later one: marked interrupted, or still
-# inProgress because the projection is behind its rollout (2026-12-13: a turn
-# aborted in a 1.4 GB rollout still read inProgress 8 s later and got no continue).
+# inProgress (killed with its app, or the projection is behind its rollout).
 _CUT = (("interrupted", False), ("inProgress", False))
 
 
@@ -508,18 +509,11 @@ def _resume_plan(home: Path, ledger: dict, inflight: Iterable[tuple[str, str]], 
 
     Candidates are threads whose latest turn hit the usage limit, then the
     ``inflight`` (thread, turn) pairs a quit interrupts. A turn already in the
-    ledger, an active /goal (the app continues those itself) and anything not
-    top-level are skipped silently.
+    ledger and anything not top-level are skipped silently.
     """
     history, state = _latest_db(home, "thread_history"), _latest_db(home, "state")
     if history is None or state is None:
         return [], {}
-    goals = _latest_db(home, "goals")
-    try:
-        goals = {row[0] for row in _query(
-            goals, "SELECT thread_id FROM thread_goals WHERE status = 'active'", ())} if goals else set()
-    except sqlite3.Error:
-        goals = set()  # Unknown goals cost at most a duplicate continue.
     stops = [(thread, turn, "limit", at) for thread, turn, at in _query(history, """
         SELECT t.thread_id, t.turn_id, t.completed_at FROM thread_turns t
         WHERE t.status = 'failed'
@@ -534,7 +528,7 @@ def _resume_plan(home: Path, ledger: dict, inflight: Iterable[tuple[str, str]], 
     seen = set()
     for thread, turn, reason, at in stops:
         row = [] if turn in ledger else _query(state, _TOP_LEVEL, (thread,))
-        if not row or row[0][0] in seen or row[0][0] in goals:
+        if not row or row[0][0] in seen:
             continue
         sid, archived, title = row[0]
         seen.add(sid)
@@ -849,6 +843,7 @@ def switch_with_desktop(
     failing, and the restart resumes the stopped ones."""
     from ccswap.codex import _codex_restart_hint
 
+    ensure_log_file(switcher.backup_dir)
     lock = FileLock(switcher.backup_dir / ".codex_desktop.lock", timeout=1.0)
     if not lock.acquire():
         return _stay(switcher, "desktop-switch-in-progress",

@@ -976,7 +976,7 @@ def test_urgent_handoff_continues_the_turns_it_interrupted(accounts, mac, sent, 
     _threads(home,
              ("user", 0, "inProgress", None, 120, {}),
              ("self", 0, "inProgress", None, 110, {}),  # The app continues it itself.
-             ("goal", 0, "inProgress", None, 100, {}),  # Active goal: the app goes on.
+             ("goal", 0, "inProgress", None, 100, {}),  # Active goal the app goes on with.
              ("moved", 0, "inProgress", None, 900, {}),  # Superseded: a dead row.
              ("moved", 1, "completed", None, 300, {}),
              ("before", 0, "inProgress", None, 7200, {}),  # Before this app launch.
@@ -998,6 +998,7 @@ def test_urgent_handoff_continues_the_turns_it_interrupted(accounts, mac, sent, 
                          " WHERE status = 'inProgress' AND thread_id != 'cli'")
         elif argv == ["open", BUNDLE]:
             _start_turn(home, "self")
+            _start_turn(home, "goal")
         elif argv[:2] == ["open", "-g"] and "/wake/" in argv[2]:
             _start_turn(home, argv[2].rpartition("/")[2])
 
@@ -1015,6 +1016,44 @@ def test_urgent_handoff_continues_the_turns_it_interrupted(accounts, mac, sent, 
     assert sent() == [_queue("user"), ["open", "-g", "codex://threads/wake/user"]]
     assert "1 archived (shelved)" in caplog.text
     assert "Codex resume: delivered interrupted thread user" in caplog.text
+
+
+def test_a_handoff_that_stops_is_in_the_switch_log(accounts, mac, monkeypatch):
+    # A `ccswap codex switch` process has no log file until something gives it one.
+    switcher, _ = accounts
+    logging.getLogger("ccswap").handlers.clear()
+    mac.start_app()
+    monkeypatch.setattr(codex_desktop, "quit_app", lambda app: "it did not quit")
+
+    with pytest.raises(SwitchError):
+        switcher.switch_to("1", json_output=True)
+
+    assert "Codex desktop handoff to Account 1: quitting" in (
+        switcher.backup_dir / "claude-swap.log").read_text(encoding="utf-8")
+
+
+def test_an_active_goal_thread_the_app_leaves_stopped_is_continued(accounts, mac, sent):
+    # The relaunched app goes on with an active goal only once its thread is loaded:
+    # goal threads cut off on 2026-12-13 15:23 and 2026-12-15 14:35 were skipped and
+    # stayed stopped for 22 and 33 minutes.
+    switcher, home = accounts
+    set_setting(switcher.backup_dir, "codex.resumeAfterRestart", "true")
+    _threads(home, ("goal", 0, "inProgress", None, 100, {}))
+    _goals(home, ("goal", "active"))
+    mac.start_app()
+
+    def app(argv):
+        if argv[0] == "osascript":
+            _quit_cuts(home)
+        elif argv == ["open", "-g", "codex://threads/wake/goal"]:
+            _start_turn(home, "goal")
+
+    mac.on_run = app
+
+    result = switcher.switch_to("1", json_output=True, urgent=True)
+
+    assert [(p["id"], p["status"]) for p in result["resumed"]] == [("goal", "delivered")]
+    assert sent() == [_queue("goal"), ["open", "-g", "codex://threads/wake/goal"]]
 
 
 def _quit_cuts(home, keep_running: str = "") -> None:
@@ -1081,9 +1120,8 @@ def _rollout(home, thread: str, written_ago: float) -> None:
 
 
 def test_a_cut_turn_the_projection_still_shows_running_is_continued(accounts, mac, sent):
-    # 2026-12-13 15:23: the quit aborted a turn (turn_aborted in a 1.4 GB rollout),
-    # thread_turns still said inProgress 8 s later, and the thread got no continue
-    # for 22 minutes. Nothing writes the rollout of a turn whose app is gone.
+    # A turn killed with its app, or whose projection is behind, still reads
+    # inProgress. Nothing writes the rollout of a turn whose app is gone.
     switcher, home = accounts
     set_setting(switcher.backup_dir, "codex.resumeAfterRestart", "true")
     _threads(home, ("lagging", 0, "inProgress", None, 60, {}))

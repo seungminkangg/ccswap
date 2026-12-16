@@ -68,19 +68,26 @@ def setup_logging(log_dir: Path, debug: bool = False) -> logging.Logger:
     return logger
 
 
+def ensure_log_file(log_dir: Path) -> logging.Logger:
+    """The shared logger, writing to ``log_dir``'s switch log.
+
+    A provider-only process (`ccswap codex switch`) has no handler yet; one set
+    up for another root must not receive its lines either.
+    """
+    logger = logging.getLogger("ccswap")
+    log_file = os.path.abspath(Path(log_dir) / "claude-swap.log")
+    if not any(getattr(h, "baseFilename", None) == log_file for h in logger.handlers):
+        setup_logging(log_dir)
+    return logger
+
+
 def log_switch(log_dir: Path, provider: str, source: object, target: object) -> None:
     """Record a Codex or Antigravity switch in the shared switch log.
 
     Claude's switcher writes "Switched from account X to Y"; these lines name
     the provider so readers that only want Claude (the menu bar) skip them.
     """
-    logger = logging.getLogger("ccswap")
-    log_file = os.path.abspath(Path(log_dir) / "claude-swap.log")
-    # A provider-only process (`ccswap codex switch`) has no handler yet; one
-    # set up for another root must not receive this line either.
-    if not any(getattr(h, "baseFilename", None) == log_file for h in logger.handlers):
-        setup_logging(log_dir)
-    logger.info(f"Switched {provider} from account {source or '?'} to {target}")
+    ensure_log_file(log_dir).info(f"Switched {provider} from account {source or '?'} to {target}")
 
 
 @dataclass(frozen=True)
