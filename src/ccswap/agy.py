@@ -29,6 +29,9 @@ from ccswap.usage_store import UsageEntry, UsageRecovery
 
 _SERVICE = "gemini"
 _ACCOUNT = "antigravity"
+# agy 1.5.30+ keeps the live login under this account and leaves the old one
+# behind, possibly stale; it still reads the old one when the new one is absent.
+_ACCOUNT_UNIFIED = "antigravity-unified"
 _AUTH_METHOD = "consumer"
 _RELATIVE_AUTH = Path(".gemini/antigravity-cli/antigravity-oauth-token")
 # Env names agy reads, checked with `strings` against agy 1.5.25: GEMINI_HOME
@@ -221,6 +224,12 @@ class Credential:
         return cls(document, email.strip().lower())
 
 
+def _keychain_account() -> str:
+    """The Keychain account agy reads the live login from, the one a switch writes."""
+    # Legacy when neither exists: every agy version reads it.
+    return _ACCOUNT_UNIFIED if macos_keychain.item_exists(_SERVICE, _ACCOUNT_UNIFIED) else _ACCOUNT
+
+
 @dataclass(frozen=True)
 class NativeLogin:
     backend: str
@@ -387,10 +396,14 @@ class AgyAccountSwitcher:
         marker = fallback.parent / "cache/antigravity-keyring-unavailable"
         if marker.exists():
             raise AgyError("Antigravity native backend is ambiguous; keyring-unavailable marker exists")
-        try:
-            raw = macos_keychain.get_password(_SERVICE, _ACCOUNT)
-        except macos_keychain.KEYCHAIN_ERRORS:
-            raise AgyError("Cannot read Antigravity native Keychain") from None
+        raw = None
+        for account in (_ACCOUNT_UNIFIED, _ACCOUNT):
+            try:
+                raw = macos_keychain.get_password(_SERVICE, account)
+            except macos_keychain.KEYCHAIN_ERRORS:
+                raise AgyError("Cannot read Antigravity native Keychain") from None
+            if raw is not None:
+                break
         credential = None
         if raw is not None:
             try:
@@ -431,7 +444,8 @@ class AgyAccountSwitcher:
     @staticmethod
     def _preflight(login: NativeLogin, target: Credential) -> None:
         if login.backend == "keychain":
-            command = (f'add-generic-password -U -a "{_ACCOUNT}" -s "{_SERVICE}" '
+            # The longer account name: the size check holds for either item.
+            command = (f'add-generic-password -U -a "{_ACCOUNT_UNIFIED}" -s "{_SERVICE}" '
                        f'-X {_encode(target.document).encode("utf-8").hex()}\n')
             if len(command.encode("utf-8")) > macos_keychain.SECURITY_STDIN_LINE_LIMIT:
                 raise AgyError("Antigravity credentials exceed the safe Keychain write size")
@@ -444,7 +458,7 @@ class AgyAccountSwitcher:
             if original.backend == "file":
                 self._write(Path.home() / _RELATIVE_AUTH, target.document)
             else:
-                macos_keychain.set_password(_SERVICE, _ACCOUNT, _encode(target.document))
+                macos_keychain.set_password(_SERVICE, _keychain_account(), _encode(target.document))
         except (AgyError, *macos_keychain.KEYCHAIN_ERRORS):
             failed = True
         try:
@@ -1148,8 +1162,9 @@ class AgyAccountSwitcher:
         record_lease: bool = True,
         hard_ceiling: float | None = None,
         gates: dict[str, float] | None = None,
+        strategy: str = "best",
     ) -> tuple[str, str, int, float | None] | None:
-        """Pick the healthiest saved Antigravity account below ``threshold`` from cache.
+        """Pick a saved Antigravity account below ``threshold`` from cache.
 
         ``gates`` maps a lowercased window label (``"5h"``, ``"weekly"``) to its
         own threshold, the same per-window gates AgyAutoSwitchEngine applies;
@@ -1161,8 +1176,17 @@ class AgyAccountSwitcher:
         45s usage polls. Running agy sessions are not counted, so after 15s the
         pick is lowest usage only. The returned count is the number of unexpired
         leases on the picked account, not live sessions.
+
+        ``strategy="consume-first"`` (the autoswitch setting) drains one account
+        at a time instead: soonest weekly reset hour first, then the most weekly
+        quota already used, then slot order. Leases do not spread launches under
+        it; they still count against the reserve gates, so a burst cannot push
+        the drained account past its threshold.
         """
         from ccswap.agy_autoswitch import MAX_USAGE_AGE_S, gemini_windows
+        from ccswap.poll_policy import parse_reset_ts
+
+        consume_first = strategy == "consume-first"
 
         data, caches = self.read_cached_accounts()
         accounts = data.get("accounts") or {}
@@ -1235,15 +1259,28 @@ class AgyAccountSwitcher:
                         continue
                     if not is_standby:
                         regular_found = True
+                    if consume_first:
+                        weekly = [(pct, reset) for label, pct, reset in windows if label == "Weekly"]
+                        reset_ts = parse_reset_ts(weekly[0][1]) if weekly and fresh else None
+                        reset_hour = (
+                            int(reset_ts // 3600) if reset_ts is not None and reset_ts > now
+                            else float("inf")
+                        )
+                        weekly_used = weekly[0][0] if weekly and fresh else 0.0
+                        # Same hour = tie, as in the autoswitch engine's consume-first.
+                        primary, secondary = reset_hour, -weekly_used
+                    else:
+                        primary, secondary = count, used if used is not None else 0.0
                     ranked.append((
                         is_standby,
                         used is None,
-                        count,
-                        used if used is not None else 0.0,
+                        primary,
+                        secondary,
                         order,
                         num,
                         str(meta.get("email", "")),
                         used,
+                        count,
                     ))
                 if regular_found:
                     ranked = [r for r in ranked if not r[0]]
@@ -1260,7 +1297,7 @@ class AgyAccountSwitcher:
                 ranked = _rank(hard_ceiling, 0.0, 0.0, require_known=True, window_gates=strict)
             if not ranked:
                 return None
-            _, _, count, _, _, num, email, used = min(ranked, key=lambda r: r[:5])
+            *_, num, email, used, count = min(ranked, key=lambda r: r[:5])
             if write_lease:
                 pruned.append({"slot": num, "ts": now})
                 atomic_write_text(
