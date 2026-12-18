@@ -120,9 +120,9 @@ def credential_fingerprint(credentials: str) -> str | None:
     """Stable identity fingerprint for a stored credential.
 
     Refresh-token hash when one exists (survives access-token rotation, so two
-    generations of the same OAuth lineage compare equal); full-content hash
-    otherwise (API keys and setup-tokens rotate never, so content identity is
-    lineage identity). None only for empty input — a caller comparing "did the
+    generations of the same OAuth lineage compare equal); the token's hash for a
+    setup-token; full-content hash otherwise (an API key never rotates, so
+    content identity is lineage identity). None only for empty input — a caller comparing "did the
     credential change?" must never get None for real bytes, or every
     comparison against it would degenerate to "changed".
     """
@@ -132,6 +132,10 @@ def credential_fingerprint(credentials: str) -> str | None:
     token = data.get("refreshToken") if data else None
     if isinstance(token, str) and token:
         return "sha256:" + hashlib.sha256(token.encode()).hexdigest()
+    if is_setup_token_credentials(credentials):
+        # The token never changes, but the same Keychain item holds MCP logins
+        # that do: by content, the live item stops matching its own backup.
+        return "sha256-token:" + hashlib.sha256(data["accessToken"].encode()).hexdigest()
     return "sha256-full:" + hashlib.sha256(credentials.encode()).hexdigest()
 
 

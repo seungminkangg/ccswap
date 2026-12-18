@@ -9327,9 +9327,6 @@ class ClaudeAccountSwitcher:
         match.
         """
         fingerprint = oauth.credential_fingerprint(original_creds)
-        # A setup token has no refresh token, so its fingerprint is the whole
-        # blob's; the access token still matches once the blob was rewritten.
-        access = (oauth.extract_oauth_data(original_creds) or {}).get("accessToken")
         for num, account in data.get("accounts", {}).items():
             if num == current_account:
                 continue
@@ -9337,8 +9334,6 @@ class ClaudeAccountSwitcher:
             if stored and (
                 stored == original_creds
                 or oauth.credential_fingerprint(stored) == fingerprint
-                or access and access == (
-                    oauth.extract_oauth_data(stored) or {}).get("accessToken")
             ):
                 return ("foreign-synced", num)
         return ("unresolved", None)

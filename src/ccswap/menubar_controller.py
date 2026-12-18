@@ -237,6 +237,8 @@ class MenuBarController:
         self._calls: list = []  # action thread -> main: (fn, args), run by tick()
         self._errors_surfaced: dict[str, dict[str, float]] = {}
         self._held: set[str] = set()  # providers whose engine switch waits on the desktop
+        self._active: dict[str, object] = {}  # provider -> account its engine last polled as active
+        self._watched: dict[str, tuple] = {}  # provider -> (account, why it stays), as logged
         self._last_usage_log: dict = {}  # (provider, account num) -> last-logged key
         self._checked_at: float | None = None
         self._last_health: tuple[str, bool] | None = None
@@ -615,7 +617,17 @@ class MenuBarController:
             state, spec = self.states[pid], self.providers[pid]
             own = "" if pid == "claude" else f"{spec.label} "  # Claude keeps its plain titles
             kind = ev.kind
-            if kind == "no-switch":  # One note per desktop hold; an outcome that settles it ends it.
+            if kind == "poll":
+                self._active[pid] = (getattr(ev, "active", None) or {}).get("number")
+                continue
+            if kind == "no-switch":
+                # Logged once per change: the account auto-switch watches, and why it stays.
+                note = (self._active.get(pid), ev.reason)
+                if self._watched.get(pid) != note:
+                    self._watched[pid] = note
+                    self._logger.info("%sauto-switch watches account %s: %s%s", own, *note,
+                                      f" ({ev.detail})" if ev.detail else "")
+                # One note per desktop hold; an outcome that settles it ends it.
                 if ev.reason not in ("desktop-busy", "active-usage-unknown", "cooldown",
                                      "desktop-recovered", "desktop-switch-in-progress"):
                     self._held.discard(pid)

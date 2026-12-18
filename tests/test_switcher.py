@@ -16549,6 +16549,21 @@ class TestActiveSlotFromLogin:
         )
         assert s.current_account_number() == "2"
 
+    def test_a_setup_token_names_its_slot_whatever_mcp_state_it_carries(
+        self, temp_home, sample_sequence_data
+    ):
+        # 2026-12-18: slot 10's setup token sat at 100% for six hours. The config
+        # named slot 8, the Keychain item's MCP logins had changed since the
+        # backup, and auto-switch watched slot 8's 90%.
+        token = {"accessToken": "sk-ant-oat01-two", "scopes": ["user:inference"]}
+        s = self._switcher(
+            sample_sequence_data,
+            json.dumps({"claudeAiOauth": token, "mcpOAuth": {"jira": {"accessToken": "new"}}}),
+            backups={"2": json.dumps(
+                {"claudeAiOauth": token, "mcpOAuth": {"jira": {"accessToken": "old"}}})},
+        )
+        assert s.current_account_number() == "2"
+
     def test_config_decides_when_the_login_says_nothing(
         self, temp_home, sample_sequence_data
     ):

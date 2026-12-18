@@ -779,3 +779,26 @@ def test_add_login_refuses_a_provider_whose_add_needs_a_terminal(env):
     assert ctl.add_login("codex") is False
     assert called == []
     assert "ccswap codex login" in env.alerts[-1][1]
+
+
+def test_the_log_says_which_account_auto_switch_watches_and_why_it_stays(env, monkeypatch):
+    # 2026-12-18: account 10 sat at 100% for six hours and nothing recorded that
+    # auto-switch was watching account 8.
+    from ccswap.autoswitch import NoSwitchEvent, PollEvent
+
+    logged = []
+    monkeypatch.setattr(env.ctl._logger, "info", lambda msg, *args: logged.append(msg % args))
+
+    def tick(number, used):
+        env.ctl._on_engine_event(
+            "claude", PollEvent(active={"number": number}, headroom={}, threshold=98.0))
+        env.ctl._on_engine_event("claude", NoSwitchEvent.below_threshold("7d", used, 98.0))
+        env.ctl.tick()
+
+    tick(8, 90.0)
+    tick(8, 91.0)  # Same account, same reason: not said again.
+    tick(10, 95.0)
+
+    assert [line for line in logged if "watches" in line] == [
+        "auto-switch watches account 8: below-threshold (7d 90% < 98%)",
+        "auto-switch watches account 10: below-threshold (7d 95% < 98%)"]
