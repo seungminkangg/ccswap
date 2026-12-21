@@ -18,7 +18,7 @@ from datetime import datetime
 from collections.abc import Callable
 from pathlib import Path
 
-from ccswap import macos_keychain, paths, spawn, usage_history
+from ccswap import exit_guard, macos_keychain, paths, spawn, usage_history
 from ccswap.settings import load_ui_settings
 from ccswap.exceptions import ClaudeSwitchError, LockError
 from ccswap.fsutil import atomic_write_text
@@ -450,6 +450,7 @@ class AgyAccountSwitcher:
             if len(command.encode("utf-8")) > macos_keychain.SECURITY_STDIN_LINE_LIMIT:
                 raise AgyError("Antigravity credentials exceed the safe Keychain write size")
 
+    @exit_guard.must_finish  # writes the live login; a quitting TUI must not cut it short
     def _activate(self, original: NativeLogin, target: Credential) -> None:
         if self._native() != original:
             raise AgyError("Antigravity native login changed externally; switch cancelled")
@@ -652,6 +653,7 @@ class AgyAccountSwitcher:
             print(f"Active Antigravity: {active['email']}{standby}" if active else "No managed Antigravity account is active")
         return payload
 
+    @exit_guard.must_finish  # saves a rotated login; a quitting TUI must not cut it short
     def _persist_refresh(
         self, number: str, baseline: Credential, refreshed: Credential,
         *, baseline_digest: str | None = None,
@@ -736,6 +738,8 @@ class AgyAccountSwitcher:
             if deadline <= time.monotonic():
                 raise _UsageSkipped
             # The child may rotate its refresh token before returning or crashing.
+            # A quitting TUI waits for it rather than leave that to recovery.
+            exit_guard.pin()
             # Persist its private recovery location before granting it that chance.
             journal = dict(cached, recovery={"kind": pending.kind, "path": pending.path})
             self._write(self.backup_dir / f"usage-{number}.json", journal)
@@ -1172,8 +1176,9 @@ class AgyAccountSwitcher:
         keeps only the gates stricter than ``threshold``, as ``ccswap run`` does.
 
         Ranks by cached usage. A short file-locked launch lease (15s) spreads
-        simultaneous ``ccswap agy run`` calls across accounts without blocking on
-        45s usage polls. Running agy sessions are not counted, so after 15s the
+        simultaneous ``ccswap agy run`` calls across accounts. A pending refresh
+        journal can make the picker wait for an in-flight quota poll.
+        Running agy sessions are not counted, so after 15s the
         pick is lowest usage only. The returned count is the number of unexpired
         leases on the picked account, not live sessions.
 
@@ -1189,6 +1194,13 @@ class AgyAccountSwitcher:
         consume_first = strategy == "consume-first"
 
         data, caches = self.read_cached_accounts()
+        # A poll journals refresh-persistence under the account lock before
+        # running agy. Don't skip a healthy account or use the higher ceiling
+        # just because we saw that temporary marker. A marker that survives
+        # the locked reread is real recovery and still excludes the account.
+        if any((c.get("recovery") or {}).get("kind") == "refresh-persistence" for c in caches.values()):
+            with self._lock():
+                data, caches = self.read_cached_accounts()
         accounts = data.get("accounts") or {}
         if not accounts:
             return None
