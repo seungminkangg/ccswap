@@ -44,6 +44,18 @@ def test_parse_week_only_account_once_the_view_is_drawn():
     }
 
 
+def test_parse_reads_windows_labelled_with_a_usage_promotion():
+    # Claude Code 2.1.355, 2026-12-22: a 2x promotion tags both labels.
+    usage = parse_usage_output(
+        "Current session · 2x\n0% used\nResets 11pm (Asia/Seoul) · 6m of 5h\n"
+        "Current week (all models) · Up to 2x\n53% used\n"
+        "Resets Dec 24 at 11pm (Asia/Seoul) · day 5 of 7\n"
+    )
+    assert usage["five_hour"]["pct"] == 0.0
+    assert usage["seven_day"]["pct"] == 53.0
+    assert usage["seven_day"]["clock"].startswith("Dec 24 at 11pm")
+
+
 def test_parse_strips_ansi_sequences():
     output = (
         b"\x1b[2KCurrent session\r\n4% used\r\nResets 5:10pm (Asia/Seoul)\r\n"

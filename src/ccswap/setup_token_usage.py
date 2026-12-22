@@ -34,7 +34,8 @@ _ANSI_RE = re.compile(
     rb"\x1b(?:\][^\x07]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[()][0-2A-Z@])"
 )
 _WINDOW_RE = re.compile(
-    r"(?P<label>Current session|Current week \(all models\))\s+"
+    # A promotion tags the label ("Current session · 2x").
+    r"(?P<label>Current session|Current week \(all models\))(?: ·[^\r\n]*)?\s+"
     r"(?:(?:\d+(?:\.\d+)?)%\s+)?(?P<pct>\d+(?:\.\d+)?)% used\s+"
     r"Resets\s+(?P<reset>[^\r\n]+)",
     re.IGNORECASE,
